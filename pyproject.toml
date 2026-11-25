@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools==75.6.0", "wheel==0.45.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "efids"
+version = "0.1.0"
+description = "Explainable Federated Intrusion Detection System for IoT Networks"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "Flask==3.1.0",
+    "flwr==1.13.1",
+    "joblib==1.4.2",
+    "matplotlib==3.9.2",
+    "numpy==1.26.4",
+    "pandas==2.2.3",
+    "psutil==6.1.0",
+    "PyYAML==6.0.2",
+    "scikit-learn==1.5.2",
+    "scipy==1.14.1",
+    "shap==0.46.0",
+    "torch==2.5.1",
+    "tqdm==4.67.1",
+]
+
+[project.optional-dependencies]
+test = ["pytest==8.3.4"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["efids", "efids.*"]
+
+[tool.setuptools.package-data]
+"efids.web" = ["templates/*.html", "static/*.css", "static/*.js"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-config --strict-markers"

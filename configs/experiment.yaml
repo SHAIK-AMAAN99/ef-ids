@@ -1,0 +1,67 @@
+# Paths are relative to the repository root unless they are absolute.
+experiment:
+  name: nbaiot_default
+  seed: 42
+  runs_dir: runs
+
+data:
+  raw_dir: 'D:\nbaiot'
+  processed_dir: data/processed
+  expected_features: 115
+  # Read in bounded chunks; use all eligible records.
+  chunk_size: 100000
+  subsample: null
+
+split:
+  train: 0.8
+  validation: 0.1
+  test: 0.1
+  stratified: true
+
+partition:
+  num_clients: 5
+  alpha: 0.5
+  min_records: 100
+  min_classes: 2
+  max_retries: 1000
+
+model:
+  input_dim: 115
+  hidden_dims: [128, 64]
+  output_dim: 11
+  activation: relu
+  dropout: 0.2
+
+training:
+  optimizer: adam
+  loss: cross_entropy
+  learning_rate: 0.001
+  batch_size: 256
+  device: cpu
+  num_workers: 0
+
+centralized:
+  # Match the federated schedule's total local epochs: 20 * 3.
+  epochs: 60
+
+federated:
+  strategy: fedavg
+  rounds: 20
+  local_epochs: 3
+  fraction_fit: 1.0
+  fraction_evaluate: 1.0
+  # Simulated clients and server communicate on this machine.
+  server_address: '127.0.0.1:8080'
+
+explanation:
+  # These bounds apply only to SHAP; they do not subsample model training.
+  background_size: 100
+  importance_sample_size: 100
+  top_k: 10
+  reconstruction_atol: 0.001
+  reconstruction_rtol: 0.001
+
+web:
+  bundle_dir: runs/nbaiot_default_federated/bundle
+  host: '127.0.0.1'
+  port: 5000
