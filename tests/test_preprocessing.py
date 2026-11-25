@@ -267,3 +267,88 @@ def test_no_unapproved_subsampling(tmp_path):
 
 def test_command_returns_nonzero_for_missing_config(tmp_path):
     assert main(["--config", str(tmp_path / "missing.yaml")]) == 1
+
+
+def test_end_to_end_dedup_conflicts_scaler_provenance_and_clients(tmp_path, dataset):
+    from efids.data.partition import run_partition, validate_client_partition
+
+    raw, paths, columns = dataset
+    original = pd.read_csv(paths[0], float_precision="round_trip").iloc[[0]]
+    # Duplicate the same benign vector in a second device and within a file.
+    second_benign = next(p for p in paths if p.name == "benign_traffic.csv" and p != paths[0])
+    for path in (paths[0], second_benign):
+        frame = pd.read_csv(path, float_precision="round_trip")
+        pd.concat([frame, original, original], ignore_index=True).to_csv(path, index=False)
+    # Two vectors with both TCP and UDP labels, repeated across device files.
+    conflict = pd.DataFrame(np.full((2, 115), 0.125), columns=columns)
+    conflict.iloc[1, 0] = 0.25
+    affected = [p for p in paths if p.parent.name == "gafgyt_attacks" and p.stem in {"tcp", "udp"}]
+    for path in affected:
+        frame = pd.read_csv(path, float_precision="round_trip")
+        pd.concat([frame, conflict, conflict], ignore_index=True).to_csv(path, index=False)
+    source_hashes = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+    config = fixture_config(tmp_path, raw)
+    config = replace(config, partition=replace(config.partition, min_records=20))
+    result = preprocess(config)
+    manifest = verify_prepared(result.processed_dir)
+    assert manifest["duplicates"]["cross_label_feature_groups"] == 2
+    assert manifest["duplicates"]["removed_rows"] == 4 + len(affected) * 4 - 4
+    assert manifest["accepted_rows"] == len(paths) * 12 + 4
+    assert sum(f["retained_rows"] for f in manifest["files"]) == manifest["accepted_rows"]
+    assert sum(f["duplicate_rows_removed"] for f in manifest["files"]) == manifest["duplicate_rows_removed"]
+    assert manifest["cleaning_accepted_rows"] == manifest["accepted_rows"] + manifest["duplicate_rows_removed"]
+    tags = np.load(result.processed_dir / "split_membership.npy")
+    labels = np.load(result.processed_dir / "y.npy")
+    values = np.load(result.processed_dir / "X_raw.npy")
+    source_ids = np.load(result.processed_dir / "source_file_ids.npy")
+    source_rows = np.load(result.processed_dir / "source_row_numbers.npy")
+    retained = np.load(result.processed_dir / "retained_source_indices.npy")
+    assert np.all(np.diff(retained) > 0)
+    # Verify the first benign source row was retained just once, with its provenance.
+    matches = np.flatnonzero((values == original.to_numpy(dtype=np.float32)).all(axis=1) & (labels == 0))
+    assert len(matches) == 1
+    assert source_ids[matches[0]] == 0
+    assert source_rows[matches[0]] == 1
+    for group in manifest["duplicates"]["conflict_groups"]:
+        assert set(group["labels"]) == {4, 5}
+        assert len(np.unique(tags[group["row_indices"]])) == 1
+    assert all(r["disjoint"] for r in manifest["split_overlap"].values())
+    scaler = joblib.load(result.processed_dir / "scaler.pkl")
+    training = values[tags == 0].astype(np.float64)
+    np.testing.assert_allclose(scaler.mean_, training.mean(axis=0), atol=1e-12)
+    np.testing.assert_allclose(scaler.var_, training.var(axis=0), atol=1e-12)
+    assert int(scaler.n_samples_seen_) == len(training)
+    before = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in result.processed_dir.iterdir()}
+    report = run_partition(config)
+    clients = [np.load(Path(report["output_dir"]) / c["index_file"]) for c in report["clients"]]
+    validate_client_partition(clients, np.load(result.processed_dir / "train_indices.npy"), labels)
+    assert before == {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in result.processed_dir.iterdir()}
+    assert source_hashes == {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+
+
+def test_scaled_overlap_preserves_failure_artifacts_and_blocks_partition(tmp_path, dataset, monkeypatch):
+    from efids.data.partition import run_partition
+    from efids.data.deduplicate import audit_split_overlap
+
+    raw, _, _ = dataset
+    config = fixture_config(tmp_path, raw)
+    def audit(path, *args):
+        report = audit_split_overlap(path, *args)
+        if path.name == "X_scaled.npy":
+            report.update(disjoint=False, cross_split_vectors=1, cross_split_rows=2)
+        return report
+    monkeypatch.setattr("efids.data.preprocess.audit_split_overlap", audit)
+    with pytest.raises(GlobalSplitError, match="inputs overlap across splits"):
+        preprocess(config)
+    processed = config.data.processed_dir / config.experiment.name
+    run = config.experiment.runs_dir / f"{config.experiment.name}_preprocess"
+    manifest = json.loads((processed / "dataset_manifest.json").read_text())
+    assert manifest["status"] == "failed_split_overlap"
+    assert manifest["split_overlap"]["raw"]["disjoint"]
+    assert manifest["split_overlap"]["scaled"]["cross_split_vectors"] == 1
+    assert (processed / "scaler.pkl").exists()
+    failure = json.loads((run / "failure.json").read_text())
+    assert failure["peak_memory_bytes"] > 0
+    assert failure["runtime_seconds"] > 0
+    with pytest.raises(ArtifactError, match="not complete"):
+        run_partition(config)

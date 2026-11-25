@@ -1,6 +1,6 @@
 # Paths are relative to the repository root unless they are absolute.
 experiment:
-  name: nbaiot_default
+  name: nbaiot_dedup_raw32
   seed: 42
   runs_dir: runs
 
@@ -62,6 +62,6 @@ explanation:
   reconstruction_rtol: 0.001
 
 web:
-  bundle_dir: runs/nbaiot_default_federated/bundle
+  bundle_dir: runs/nbaiot_dedup_raw32_federated/bundle
   host: '127.0.0.1'
   port: 5000

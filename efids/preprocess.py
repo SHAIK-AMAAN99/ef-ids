@@ -25,6 +25,8 @@ def main(argv=None) -> int:
         return 1
     manifest = result.manifest
     print(f"{'REUSED' if result.reused else 'COMPLETED'} preprocessing: sources={manifest['source_file_count']} input={manifest['input_rows']} accepted={manifest['accepted_rows']} rejected={manifest['rejected_rows']}")
+    print(f"Deduplicated before splitting: removed={manifest['duplicates']['removed_rows']} conflicting_vectors={manifest['duplicates']['cross_label_feature_groups']}")
+    print(f"Cross-split vectors: raw_float32={manifest['split_overlap']['raw']['cross_split_vectors']} scaled_float32={manifest['split_overlap']['scaled']['cross_split_vectors']}")
     print("Class | Total | Train | Validation | Test")
     for label in CLASS_LABELS:
         counts = [manifest["split"]["per_class_counts"][name][label] for name in ("train", "validation", "test")]

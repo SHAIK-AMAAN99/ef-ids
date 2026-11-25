@@ -1,18 +1,15 @@
 # EF-IDS
 
 Explainable Federated Intrusion Detection System for IoT Networks, a B.E.
-final-year project using the real N-BaIoT dataset (Meidan et al., 2018).
+final-year project using N-BaIoT (Meidan et al., 2018).
 
-Implementation status: **step 4, preprocessing and client partitioning implemented**.
-Training, evaluation, SHAP, and the web app will be implemented in subsequent
-approved steps. Preprocessing, unseen-subset analysis, and client partitioning
-commands are available; training and evaluation commands below are planned
-interfaces. No training or prediction results have
-been generated.
+Implemented: **steps 1–4, preprocessing and client partitioning**.
+Training, evaluation, SHAP and the dashboard await approved later steps.
+No training or prediction results have been generated.
 
-## Setup
+## Setup and configuration
 
-Use Python **3.11.9** and PowerShell. From the repository root:
+Use Python **3.11.9** and PowerShell from the repository root:
 
 ```powershell
 .\.venv\Scripts\python.exe --version
@@ -20,63 +17,31 @@ Use Python **3.11.9** and PowerShell. From the repository root:
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-If creating a virtual environment from scratch with an installed Python 3.11.9:
+For a fresh environment: `py -3.11 -m venv .venv` with Python 3.11.9 installed.
+Package metadata pins direct dependencies; `requirements.txt` locks the full
+installed environment. Verified versions: PyTorch 2.5.1, Flower 1.13.1,
+SHAP 0.46.0, scikit-learn 1.5.2 and Flask 3.1.0. Imports have smoke tests.
 
-```powershell
-py -3.11 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
-
-The package metadata pins direct runtime dependencies. `requirements.txt`
-locks the complete installed environment, including transitive, test, build,
-and pip dependencies, using `python -m pip freeze --all`.
-The environment checks verified Python 3.11.9, PyTorch 2.5.1, Flower 1.13.1,
-SHAP 0.46.0, scikit-learn 1.5.2, and Flask 3.1.0. Dependency imports are
-covered by the step 1 smoke tests.
-
-## Configuration
-
-Load the supplied configuration in Python:
-
-```python
-from efids.config import load_config
-
-config = load_config("configs/experiment.yaml")
-print(config.federated.rounds)
-snapshot = config.to_dict()
-```
-
-Each section is a frozen dataclass. All keys are required; unknown, duplicate,
-or missing keys raise `ConfigError`, as do incorrect types, non-finite numbers,
-invalid ranges, and inconsistent feature/class dimensions. Numeric strings
-and booleans are not accepted as integers or learning rates. The loader requires
-split ratios to sum to one within an absolute tolerance of `1e-9`.
-
-A relative config-file argument is relative to the working directory.
-Paths inside the YAML resolve against the repository root, even when the
-config file is elsewhere. `load_config()` locates the default YAML independently
-of the working directory. `to_dict()` returns a serializable config snapshot
-with absolute paths that can be loaded again. Loading checks settings without
-reading CSVs or creating directories; output paths inside the raw dataset
-directory are rejected.
+`efids.config.load_config("configs/experiment.yaml")` loads frozen typed
+dataclasses. `config.to_dict()` returns a reloadable snapshot with absolute
+paths. Unknown, duplicate or missing keys, incorrect types, non-finite values,
+invalid ranges and inconsistent dimensions raise `ConfigError`. Numeric
+strings/booleans are not accepted as numeric settings. Split ratios must sum
+to one within `1e-9`. Relative paths inside YAML resolve against the repository
+root; the config-file argument resolves against the working directory.
+Loading reads no CSVs and creates no directories. Output paths in the raw
+dataset are rejected. The default experiment is **`nbaiot_dedup_raw32`**.
 
 ## Dataset
 
-The dataset remains at **`D:\nbaiot`**. Treat that directory as read only.
-Never copy it into this repository. The expected layout has nine device folders,
-each with `benign_traffic.csv` and five CSVs in `gafgyt_attacks/`. Seven devices
-also have five CSVs in `mirai_attacks/`; Ennio_Doorbell and
-Samsung_SNH_1011_N_Webcam have no Mirai folder. Ignore the root
-`demonstrate_structure.csv`.
-
-Expected input: 9 benign, 45 Gafgyt, and 35 Mirai CSVs, with 115 numeric
-features per record. The folder supplies the attack family so Gafgyt and Mirai
-`scan.csv` and `udp.csv` receive distinct labels. The dataset contains millions
-of records; memory must be checked before processing. Subsampling requires
-the user's approval. The default configuration requests all eligible records.
-
-Root `data/` and `runs/` are ignored by Git. The source package `efids/data/`
-is tracked.
+Raw data remains at **`D:\nbaiot`**, read only. Never copy, extract, move, delete
+or overwrite anything there. Nine device folders each contain
+`benign_traffic.csv` and five CSVs in `gafgyt_attacks/`. Seven also contain five
+CSVs in `mirai_attacks/`; Ennio_Doorbell and Samsung_SNH_1011_N_Webcam have no
+Mirai folder. Ignore root `demonstrate_structure.csv`. Expected: 9 benign,
+45 Gafgyt and 35 Mirai CSVs, with 115 numeric features. Folder names distinguish
+Gafgyt/Mirai `scan.csv` and `udp.csv`. Subsampling is disabled.
+Root `data/` and `runs/` are Git-ignored; source `efids/data/` is tracked.
 
 ## Preprocessing (IM1)
 
@@ -84,23 +49,48 @@ is tracked.
 .\.venv\Scripts\python.exe -m efids.preprocess --config configs/experiment.yaml
 ```
 
-The command verifies the entire expected directory layout and the 115-column
-schema before writing artifacts. Every file must use the same column order.
-It reads every record in chunks of at most 8,192 rows (also bounded by
-`data.chunk_size`), retains float32 model inputs, and fits `StandardScaler`
-using `partial_fit` on training records only. Non-numeric, missing, infinite,
-and float32-overflow records are rejected. Infinity is converted to missing;
-there is no imputation. The manifest records mutually exclusive rejection
-reasons in that priority order, along with accepted and input counts per file.
-No subsampling is implemented or enabled.
+Validate the full layout, 115 features and matching column order before writing.
+Read chunks bounded by 8,192 rows and `data.chunk_size`. Reject non-numeric,
+missing, infinite and float32-overflow rows in that mutually exclusive priority
+order. Infinity becomes missing; there is no imputation. Memory and free disk
+are checked; no sampling is performed.
 
-The global split is frozen **after cleaning and before scaler fitting**.
-PCG64 with seed 42 shuffles each class, with largest-remainder stratified quotas.
-Global train and validation sizes are the floors of their configured proportions;
-test receives the remainder. Every class must appear in all three splits.
-Step 4 will reuse these saved indices and add client partitioning only.
+### Deduplication, splitting and scaling
 
-The fixed class IDs are:
+Define duplicates by exact numeric **raw features cast to float32 before
+scaling, across all devices**; signed zeros compare equal. Keep the first
+accepted source row per **(vector, label)** in the `DEVICES` order in
+`efids/data/preprocess.py`, then benign and alphabetically ordered attack
+families/files. Externally sorted BLAKE2b fingerprints bound memory. Every
+repeated fingerprint is checked against full feature bytes; true collisions
+spill to SQLite. Hashes alone never decide equality. Temporary files are under
+the new preprocessing run's `_scratch/`, removed on success.
+
+The two vectors bearing both Gafgyt TCP and UDP labels retain one row per label.
+**Both representatives of each vector go into the same split**. Identical
+inputs with conflicting labels remain ambiguous for any deterministic classifier.
+The model, cross-entropy loss, class weights and training settings are unchanged.
+
+Freeze the split **after cleaning/deduplication and before fitting the scaler**.
+PCG64 seed 42 supplies largest-remainder stratified class quotas: train is
+`floor(N * 0.8)`, validation is `floor(N * 0.1)`, test receives the remainder.
+Every class must occur in every split. Conflicting groups receive a seeded
+preferred split with probabilities 0.8/0.1/0.1. A constrained binary assignment
+using SciPy/HiGHS fits whole groups into exact class quotas; per-class seeded
+singleton shuffles fill the remaining quotas. Impossible atomic assignments
+raise `GlobalSplitError` instead of dividing groups.
+
+The old scaler was fit with duplicates present. Fit a fresh `StandardScaler`
+using `partial_fit` on **only the new deduplicated training rows**. Compaction,
+fitting and scaling use bounded sequential reads with float32 storage.
+Independently audit both **raw and scaled float32 inputs**, ignoring labels,
+for train/validation, train/test and validation/test. Scaling may round distinct
+raw vectors to identical inputs. Any overlap writes `split_overlap.json` and
+raises `GlobalSplitError`; rows/splits are never silently changed to hide it.
+Successful preprocessing requires zero overlapping vectors for every split
+pair in both representations.
+
+Fixed label order:
 
 | ID | Class |
 |---:|---|
@@ -116,137 +106,100 @@ The fixed class IDs are:
 | 9 | Mirai: UDP |
 | 10 | Mirai: UDPplain |
 
-An exact duplicate means equal numeric feature values as parsed to float64,
-before float32 conversion; signed zeros compare equal. This compares numeric
-records rather than CSV text formatting. The audit uses temporary canonical
-float64 bytes, externally sorted fingerprints, and complete byte comparisons
-for every repeated fingerprint. Hash collisions are resolved on disk and cannot
-create false duplicates. The temporary audit data is removed after counting;
-the final feature arrays are float32. Duplicates are **retained**.
+`data/processed/nbaiot_dedup_raw32/` holds `X_raw.npy`, `X_scaled.npy`, `y.npy`,
+frozen indices/membership, source file IDs, one-based logical source row
+numbers, retained original accepted-row indices, scaler, fixed-order label
+encoder and label map. The manifest records source/artifact SHA-256 hashes,
+per-file input/rejected/retained/removed counts, per-class/split counts,
+conflicting groups, equality audits, runtime and process peak memory.
+`cleaning_accepted_rows` counts valid source rows; `accepted_rows` counts retained
+rows after deduplication. Removed duplicates are not rejected invalid records.
 
-The audit separately reports feature duplicates, duplicates including the
-class ID, feature groups with multiple labels, and train/test overlap with and
-without matching labels. "Excess rows" means the sum of group size minus one.
-Shared-row counts include train and test members; pair counts enumerate
-train/test matching pairs or differing-label pairs. These definitions avoid
-confusing pairs, groups, and excess rows.
+`runs/nbaiot_dedup_raw32_preprocess/` holds the resolved config, manifest, scaler,
+label artifacts, overlap report, summary and log. Repeat commands verify hashes
+and source size/modification metadata before reuse. Changed processing settings
+or incomplete output fail instead of overwriting.
 
-Prepared artifacts are under `data/processed/nbaiot_default/`:
-`X_raw.npy`, `X_scaled.npy`, `y.npy`, `train_indices.npy`,
-`validation_indices.npy`, `test_indices.npy`, `split_membership.npy`, source
-file IDs and one-based logical CSV record numbers, the scaler, label encoder,
-and label map. The manifest contains source SHA-256 hashes, per-file counts,
-per-class split counts, duplicate counts, artifact checksums, runtime, and
-measured process peak memory. Feature files are written sequentially; future
-training can load them with NumPy memory mapping.
+Old `nbaiot_default` data, splits, scaler, partitions and diagnostics remain
+intact. The new experiment replaces the keep-all-rows policy. With verified
+disjoint new inputs, a separate unseen-subset report is unnecessary.
+`efids.data.unseen` remains available for historical analysis. Exact input
+disjointness does not establish independent flows, devices or times.
 
-`runs/nbaiot_default_preprocess/` stores the resolved config, manifest, scaler,
-label encoder, label map, summary JSON, and log. A repeat command verifies
-artifact hashes and source size/modification metadata before reusing the cache;
-it preserves the original frozen splits. Changed processing settings or an
-incomplete cache produce a named error instead of overwriting results.
+The first real `nbaiot_dedup_raw32` run retained 2,278,178 rows and found zero
+raw cross-split vectors, but **341 scaled float32 vectors (1,431 rows) still
+span splits**. It exited non-zero with `GlobalSplitError`; this experiment is
+incomplete and must not be used for training. Raw deduplication alone therefore
+does not satisfy model-input disjointness. The separate unseen-subset requirement
+cannot be retired until the scaled overlap is resolved. Diagnostic client
+assignments report configured partition counts, but are not a completed pipeline
+partition. Grouping additional vectors that become equal after scaling, then
+refitting and rechecking, requires the user's next decision.
 
-Exact duplicates across held-out splits and identical features with different
-labels can affect later evaluation. Their measured counts must accompany
-reported model results; removing them requires approval and a new experiment.
+### Cross-device repetition and scarce classes
 
-The duplicate decision is to **keep every row and the frozen split**. Step 7
-must report metrics on both the full test set and the subset whose **scaled
-float32 model-input features** do not occur in global training. Equality ignores
-labels, treats signed zeros as equal, and excludes matches created by float32
-conversion or scaling. This definition differs from step 3's original float64
-duplicate audit. Validation-only matches are allowed; duplicates within the
-unseen test subset are retained. The same global subset must be used when
-comparing centralized, federated global, and client models.
+The accepted local provenance audit checked 16 RARs against 80 extracted attack
+CSVs: zero size/CRC32 mismatches and no missing CRC32 values. Nine benign CSVs
+were not covered. Independent parsing of 2,838,272 Gafgyt rows found no cached
+feature, label or source-provenance mismatches. Repetition exists in the source
+files; these checks do not validate the authors' PCAP feature extraction.
 
-These are two views of the same frozen test set; neither changes training or
-removes records from the prepared data. The unseen subset addresses exact
-input overlap but does not guarantee independent flows, devices, or times.
-Its class distribution differs from the full test set and must accompany its
-metrics. Counts are generated by this read-only analysis:
+Measured raw float32 vectors before scaling:
 
-```powershell
-python -m efids.data.unseen --config configs/experiment.yaml --update-readme
-```
+| Gafgyt class | Unique | Shared by ≥2 devices | Shared by all 9 |
+|---|---:|---:|---:|
+| Combo | 62,213 | 60,684 | 51,786 |
+| Junk | 31,293 | 30,816 | 26,700 |
+| Scan | 31,087 | 29,862 | 25,473 |
+| TCP | 102 | 102 | 92 |
+| UDP | 114 | 113 | 105 |
 
-<!-- UNSEEN_COUNTS_START -->
-Measured full test rows: **706,262**; unseen model-input rows: **107,471**.
-
-| Class | Full test | Unseen test |
-|---|---:|---:|
-| Benign | 55,594 | 49,431 |
-| Gafgyt: Combo | 51,515 | 179 |
-| Gafgyt: Junk | 26,179 | 78 |
-| Gafgyt: Scan | 25,511 | 154 |
-| Gafgyt: TCP | 85,985 | 1 |
-| Gafgyt: UDP | 94,637 | 1 |
-| Mirai: ACK | 64,382 | 9,333 |
-| Mirai: Scan | 53,798 | 10,216 |
-| Mirai: SYN | 73,330 | 10,387 |
-| Mirai: UDP | 123,000 | 19,695 |
-| Mirai: UDPplain | 52,331 | 7,996 |
-
-Generated from `unseen_test_manifest.json`; comparison uses scaled float32 inputs.
-<!-- UNSEEN_COUNTS_END -->
-
-Some classes have very few unseen test records. Their per-class scores can
-change sharply with a single prediction and must be interpreted with their
-reported support counts.
+Full device-pair/class overlap and checksums remain in
+`runs/nbaiot_gafgyt_provenance_check/`. Raw/scaled within-class counts agreed
+there. TCP and UDP have **too few unique records for reliable scores**: small
+validation/test supports mean individual predictions can move F1 substantially.
+The two conflicting vectors add ambiguity. Publish class support with future
+metrics. Deduplication changes distribution from the original row-weighted data.
 
 ## Client partitioning (IM2 data side)
 
 ```powershell
-python -m efids.data.partition --config configs/experiment.yaml
+.\.venv\Scripts\python.exe -m efids.data.partition --config configs/experiment.yaml
 ```
 
-This command reads the existing `train_indices.npy`, label array and frozen
-membership. It does not create or alter any global split. For each training
-class, PCG64 seeded with 42 shuffles its indices and draws five client
-proportions from Dirichlet alpha 0.5. Cumulative proportions determine floored
-cut points; the final client receives the remainder. Client index order is
-then shuffled. No balancing changes the sampled probabilities.
+Read only the frozen training indices for assignment. Per class, PCG64 seed 42
+shuffles indices and draws five client proportions from Dirichlet alpha 0.5.
+Floored cumulative cuts assign indices; the final client receives the remainder.
+Client order is shuffled. No balancing changes the draws. Retry the whole
+assignment if any client has fewer than 100 rows or two classes, advancing the
+same RNG, up to 1,000 retries after the initial attempt. Known impossibilities
+fail before sampling. Manifests record both attempts and retries.
 
-The whole assignment is retried when any client has fewer than 100 records
-or two classes. The same seeded generator advances across retries. The config
-allows up to 1,000 retries after the first attempt; impossibilities that can
-be established from record or class counts fail before sampling. The saved
-manifest reports both attempts and retries (first-attempt success is zero
-retries).
+`runs/nbaiot_dedup_raw32_partition/` holds client indices/counts, retries,
+runtime/memory, checksums, resolved config and dataset manifest. Checks prove
+client disjointness, full training coverage, no held-out indices and unchanged
+prepared-data checksums. Prepared data is read only during partitioning.
 
-Outputs are new files under `runs/nbaiot_default_partition/`: client index
-arrays, class counts, retry count, measured memory/runtime, dependency and
-client checksums, resolved config, and a copy of the dataset manifest. Existing
-prepared arrays, scalers, labels, and frozen train/validation/test indices are
-read only. Before completion the command verifies exact client disjointness,
-full training coverage, and unchanged prepared-data checksums.
+## Planned experiment and run order
 
-## Planned experiment
+Defaults remain seed 42, stratified 80:10:10, five clients, alpha 0.5, MLP
+115 → 128 → 64 → 11, ReLU, dropout 0.2, cross-entropy, Adam, learning rate
+0.001, batch 256. FedAvg weights by examples for 20 rounds, three local epochs
+and all clients. Centralized training uses the same union, scaler, model, seed
+and test set for 60 epochs (20 × 3). The report left dropout, centralized epochs,
+client minimums and SHAP bounds unspecified; these explicit defaults and the
+100-record training-only SHAP background document those choices.
+Deduplication/atomic groups are the user-approved preprocessing design change.
 
-`configs/experiment.yaml` preserves the report defaults: seed 42, a frozen
-stratified 80:10:10 train/validation/test split, five clients, Dirichlet
-alpha 0.5, and an MLP with widths 115 → 128 → 64 → 11. Training uses ReLU,
-dropout, cross-entropy, Adam, learning rate 0.001, and batch size 256.
-FedAvg uses example-count weights, 20 rounds, three local epochs, and all
-clients each round. The centralized baseline uses the same training union,
-scaler, model, seed, and held-out test set.
+Before any full step 5 training run, benchmark **one real-data epoch**, report
+peak memory and estimated centralized/federated time, and await explicit
+approval. No training has started.
 
-Parameters the report leaves unspecified are explicit in the initial config:
-dropout 0.2, centralized training for 60 epochs (20 × 3), at least 100 records
-and two classes per client with up to 1,000 partition retries, and a SHAP
-background bounded at 100 training records. These additional defaults are
-recorded for reproducibility.
-
-Before any full training run in step 5, benchmark **one epoch on the real
-training data**, report peak memory and the estimated total centralized and
-federated training times, and wait for explicit approval. No full training is
-authorized by the preprocessing or partitioning steps.
-
-## Required run order after implementation
+After all remaining stages are implemented:
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
 python -m efids.preprocess --config configs/experiment.yaml
-python -m efids.data.unseen --config configs/experiment.yaml
 python -m efids.data.partition --config configs/experiment.yaml
 python -m efids.train_centralized --config configs/experiment.yaml
 python -m efids.run_federated --config configs/experiment.yaml
@@ -255,24 +208,18 @@ python -m efids.build_bundle --run-dir runs/<run_name>
 flask --app efids.web:create_app run --host 127.0.0.1 --port 5000
 ```
 
-Replace `<run_name>` with the actual directory printed by the training command.
-Use the evaluation command for both training runs, and build the dashboard
-bundle from the selected federated run.
+Use actual training directories for `<run_name>`, evaluate both runs and build
+the dashboard bundle from the chosen federated run.
 
-## Reproducing the results
+## Reproducing results and limitations
 
-The seed is 42 and the configuration is `configs/experiment.yaml`.
-Results will be generated by executing the real-data pipeline and recorded
-with resolved configs, manifests, checkpoints, metrics, plots, and API responses.
-`RESULTS.md` and `VERIFICATION.md` will be generated at the final verification
-step. They do not exist yet because no experiment has run.
+Use seed 42, `configs/experiment.yaml`, experiment `nbaiot_dedup_raw32`.
+Resolved configs, source hashes, manifests and frozen indices document
+preparation. Final `RESULTS.md` and `VERIFICATION.md` await actual
+training/evaluation in step 10; no training metrics exist yet. SHAP selection
+awaits a trained model and numerical reconstruction tests; explanations will
+use training-only backgrounds and keep contribution signs.
 
-## SHAP and limitations
-
-The SHAP explainer has not yet been selected. Selection requires testing the
-installed explainers on a trained model and checking output reconstruction.
-The eventual explanation will use training-only background records and keep
-the signs of predicted-class feature contributions.
-
-This project uses simulated federated clients and an older research dataset.
-It is an academic prototype with no production security guarantees.
+Simulated clients, dataset age, scarce TCP/UDP support, conflicting labels,
+changed class distributions and dependence beyond exact duplicates limit later
+claims. This academic prototype has no production security guarantees.

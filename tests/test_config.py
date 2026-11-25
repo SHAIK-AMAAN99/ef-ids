@@ -205,7 +205,7 @@ def test_relative_output_paths_are_rooted_in_repository(tmp_path, monkeypatch):
     config = load_config()
     assert config.experiment.runs_dir == PROJECT_ROOT / "runs"
     assert config.data.processed_dir == PROJECT_ROOT / "data" / "processed"
-    assert config.web.bundle_dir == PROJECT_ROOT / "runs" / "nbaiot_default_federated" / "bundle"
+    assert config.web.bundle_dir == PROJECT_ROOT / "runs" / "nbaiot_dedup_raw32_federated" / "bundle"
     assert not (tmp_path / "runs").exists()
     assert not (tmp_path / "data").exists()
 

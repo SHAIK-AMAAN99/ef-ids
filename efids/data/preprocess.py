@@ -22,7 +22,7 @@ import yaml
 from sklearn.preprocessing import LabelEncoder, StandardScaler
 
 from efids.config import Config
-from efids.data.audit import DuplicateAuditor
+from efids.data.deduplicate import Float32Index, audit_split_overlap, canonical_float32, deduplicate
 from efids.data.errors import (
     ArtifactError, CSVReadError, DatasetLayoutError, GlobalSplitError,
     MissingSourceFileError, ResourceError, SchemaError, UnknownLabelError,
@@ -230,7 +230,16 @@ def _allocate(counts: np.ndarray, total: int, rng) -> np.ndarray:
 
 
 def freeze_global_split(labels: np.ndarray, config: Config, directory: Path) -> dict:
-    """Seeded stratification with exact global sizes and largest-remainder quotas."""
+    return freeze_grouped_split(labels, (), config, directory)
+
+
+def freeze_grouped_split(labels, conflict_groups, config: Config, directory: Path) -> dict:
+    """Exact stratified quotas with conflicting-label vectors kept atomic.
+
+    Assign multi-label groups to quota capacities, then shuffle and fill each
+    label's singleton rows. A constrained binary assignment preserves both
+    exact quotas and group integrity; impossible groupings fail explicitly.
+    """
     if not config.split.stratified:
         raise GlobalSplitError("The report requires split.stratified=true")
     counts = np.bincount(labels, minlength=len(CLASS_LABELS)).astype(np.int64)
@@ -248,31 +257,65 @@ def freeze_global_split(labels: np.ndarray, config: Config, directory: Path) -> 
         raise GlobalSplitError("Stratified split cannot place every class in train, validation and test; provide more records")
     if max(n_train, n_validation, total - n_train - n_validation, int(counts.max())) * 8 > SPLIT_BUFFER_BYTES:
         raise ResourceError("Global split index buffer exceeds its 64 MiB memory budget; no subsampling was performed")
-    tag_path = directory / "split_membership.npy"
-    tags = np.lib.format.open_memmap(tag_path, mode="w+", dtype=np.uint8, shape=(total,))
-    streams = [(directory / f"{name}.indices.tmp").open("wb") for name in SPLIT_NAMES]
-    try:
-        for label_id, quota in enumerate(quotas):
-            indices = np.flatnonzero(labels == label_id).astype(np.int64, copy=False)
-            rng.shuffle(indices)
-            start = 0
-            for split_id, count in enumerate(quota):
-                selection = indices[start:start + count]
-                selection.tofile(streams[split_id])
-                tags[selection] = split_id
-                start += count
-        tags.flush()
-    finally:
-        for stream in streams:
-            stream.close()
-        tags._mmap.close()
-    for name in SPLIT_NAMES:
-        temporary = directory / f"{name}.indices.tmp"
-        indices = np.fromfile(temporary, dtype=np.int64)
+    tags = np.full(total, 255, dtype=np.uint8)
+    grouped = np.zeros(total, dtype=bool)
+    remaining = quotas.copy()
+    if len(conflict_groups):
+        from scipy.optimize import Bounds, LinearConstraint, milp
+        from scipy.sparse import lil_matrix
+
+        n_groups = len(conflict_groups)
+        if n_groups * 3 * 8 > SPLIT_BUFFER_BYTES:
+            raise ResourceError("Conflicting-vector assignment exceeds the split memory budget")
+        matrix = lil_matrix((n_groups + len(CLASS_LABELS) * 3, n_groups * 3), dtype=np.float64)
+        lower = np.r_[np.ones(n_groups), np.zeros(len(CLASS_LABELS) * 3)]
+        upper = np.r_[np.ones(n_groups), quotas.ravel()]
+        costs = rng.random((n_groups, 3)) * 1e-4
+        preferred = rng.choice(3, size=n_groups, p=[config.split.train, config.split.validation, config.split.test])
+        costs += np.eye(3)[preferred] * -1
+        for group_id, group in enumerate(conflict_groups):
+            group = np.asarray(group, dtype=np.int64)
+            if (not len(group) or group.min() < 0 or group.max() >= total
+                    or len(np.unique(group)) != len(group) or grouped[group].any()):
+                raise GlobalSplitError("Conflicting vector groups contain invalid or repeated row indices")
+            grouped[group] = True
+            group_counts = np.bincount(labels[group], minlength=len(CLASS_LABELS))
+            for split_id in range(3):
+                column = group_id * 3 + split_id
+                matrix[group_id, column] = 1
+                for label_id in np.flatnonzero(group_counts):
+                    matrix[n_groups + label_id * 3 + split_id, column] = group_counts[label_id]
+        assignment = milp(costs.ravel(), integrality=np.ones(n_groups * 3),
+                          bounds=Bounds(0, 1), constraints=LinearConstraint(matrix.tocsc(), lower, upper),
+                          options={"time_limit": 60})
+        if not assignment.success:
+            raise GlobalSplitError("Impossible grouped stratified split: atomic vectors cannot meet class quotas; " + assignment.message)
+        selections = np.rint(assignment.x).astype(np.int64).reshape(-1, 3)
+        if not (selections.sum(axis=1) == 1).all():
+            raise GlobalSplitError("Grouped split solver returned a non-integral assignment")
+        for group, choice in zip(conflict_groups, selections):
+            split_id = int(np.argmax(choice))
+            group = np.asarray(group, dtype=np.int64)
+            tags[group] = split_id
+            remaining[:, split_id] -= np.bincount(labels[group], minlength=len(CLASS_LABELS))
+        if (remaining < 0).any():
+            raise GlobalSplitError("Atomic groups exceed a stratified quota")
+    for label_id, quota in enumerate(remaining):
+        indices = np.flatnonzero((labels == label_id) & ~grouped)
+        if int(quota.sum()) != len(indices):
+            raise GlobalSplitError("Singleton counts differ from remaining stratified quotas")
+        rng.shuffle(indices)
+        start = 0
+        for split_id, count in enumerate(quota):
+            tags[indices[start:start + count]] = split_id
+            start += count
+    if (tags == 255).any():
+        raise GlobalSplitError("Grouped split left rows unassigned")
+    np.save(directory / "split_membership.npy", tags, allow_pickle=False)
+    for split_id, name in enumerate(SPLIT_NAMES):
+        indices = np.flatnonzero(tags == split_id)
         rng.shuffle(indices)
         np.save(directory / f"{name}_indices.npy", indices, allow_pickle=False)
-        del indices
-        temporary.unlink()
     return {name: {label: int(quotas[i, split_id]) for i, label in enumerate(CLASS_LABELS)}
             for split_id, name in enumerate(SPLIT_NAMES)}
 
@@ -334,7 +377,30 @@ def _write_json(path, document):
 def _processing_config(config):
     snapshot = config.to_dict()
     return {"data": snapshot["data"], "split": snapshot["split"],
-            "seed": config.experiment.seed, "class_labels": list(CLASS_LABELS)}
+            "seed": config.experiment.seed, "class_labels": list(CLASS_LABELS),
+            "deduplication": "raw_float32_vector_and_label_v1; atomic conflicting-label groups"}
+
+
+def _compact_caches(paths, keep, n_features, chunk_size):
+    """Compact only this run's scratch caches, with bounded sequential reads."""
+    specifications = {"features": (np.float32, n_features), "labels": (np.uint8, 1),
+                      "source_files": (np.uint16, 1), "source_rows": (np.uint64, 1)}
+    for name, (dtype, width) in specifications.items():
+        path = paths[name]
+        temporary = path.with_suffix(path.suffix + ".kept")
+        offset = 0
+        with path.open("rb") as source, temporary.open("wb") as target:
+            while True:
+                block = np.fromfile(source, dtype=dtype, count=chunk_size * width)
+                if not len(block):
+                    break
+                block = block.reshape(-1, width)
+                selection = keep[offset:offset + len(block)]
+                block[selection].tofile(target)
+                offset += len(block)
+        if offset != len(keep):
+            raise ArtifactError(f"Compaction row count mismatch: {path}")
+        temporary.replace(path)
 
 
 def verify_prepared(directory: Path) -> dict:
@@ -384,15 +450,16 @@ def preprocess(config: Config, logger: logging.Logger | None = None) -> Preproce
     logger.addHandler(handler)
     monitor = PeakMemory()
     monitor.start()
-    scratch = processed / "_scratch"
+    scratch = run_dir / "_scratch"
     scratch.mkdir()
-    auditor = DuplicateAuditor(scratch, len(columns))
+    auditor = Float32Index(scratch, len(columns))
     raw_paths = {"features": scratch / "features.f32", "labels": scratch / "labels.u8",
                  "source_files": scratch / "source_files.u16", "source_rows": scratch / "source_rows.u64"}
     handles = {name: path.open("wb") for name, path in raw_paths.items()}
     file_manifests = []
     accepted_total = 0
     class_counts = np.zeros(len(CLASS_LABELS), dtype=np.int64)
+    labels = tags = None
     try:
         (run_dir / "resolved_config.yaml").write_text(yaml.safe_dump(config.to_dict(), sort_keys=False), encoding="utf-8")
         for source in sources:
@@ -407,12 +474,13 @@ def preprocess(config: Config, logger: logging.Logger | None = None) -> Preproce
                         for frame in chunks:
                             if list(frame.columns) != columns or not isinstance(frame.index, pd.RangeIndex):
                                 raise SchemaError(f"{source.path}: record width differs from the 115-feature header")
-                            values64, values32, keep, reasons = clean_chunk(frame)
+                            _, values32, keep, reasons = clean_chunk(frame)
+                            values32 = canonical_float32(values32)
                             values32.tofile(handles["features"])
                             np.full(len(values32), source.label_id, dtype=np.uint8).tofile(handles["labels"])
                             np.full(len(values32), source.file_id, dtype=np.uint16).tofile(handles["source_files"])
                             (np.flatnonzero(keep).astype(np.uint64) + input_rows + 1).tofile(handles["source_rows"])
-                            auditor.append(values64)
+                            auditor.append(values32)
                             input_rows += len(frame)
                             accepted += len(values32)
                             for reason, count in reasons.items():
@@ -439,13 +507,35 @@ def preprocess(config: Config, logger: logging.Logger | None = None) -> Preproce
             logger.info("File %s/%s %s: input=%s accepted=%s rejected=%s", source.file_id + 1, len(sources), source.relative_path, input_rows, accepted, sum(rejected.values()))
         for handle in handles.values():
             handle.close()
+        cleaning_accepted_total = accepted_total
+        labels = np.memmap(raw_paths["labels"], mode="r", dtype=np.uint8, shape=(accepted_total,))
+        try:
+            retained, conflicts, duplicates = deduplicate(auditor, raw_paths["features"], labels, len(CLASS_LABELS), logger)
+        finally:
+            labels._mmap.close()
+        retained_indices = np.flatnonzero(retained)
+        np.save(processed / "retained_source_indices.npy", retained_indices, allow_pickle=False)
+        new_conflicts = [np.searchsorted(retained_indices, group).tolist() for group in conflicts]
+        duplicates["conflict_groups"] = [{"row_indices": group} for group in new_conflicts]
+        offset = 0
+        for file in file_manifests:
+            count = file["accepted_rows"]
+            file["retained_rows"] = int(retained[offset:offset + count].sum())
+            file["duplicate_rows_removed"] = count - file["retained_rows"]
+            offset += count
+        _compact_caches(raw_paths, retained, len(columns), chunk_size)
+        accepted_total = len(retained_indices)
+        del retained, retained_indices
+        class_counts = np.array(duplicates["per_class_retained_rows"], dtype=np.int64)
+        logger.info("Raw float32 deduplication: input=%s retained=%s removed=%s conflicting_vectors=%s", cleaning_accepted_total, accepted_total, duplicates["removed_rows"], len(new_conflicts))
         _wrap_npy(raw_paths["labels"], processed / "y.npy", np.uint8, (accepted_total,))
         labels = np.load(processed / "y.npy", mmap_mode="r", allow_pickle=False)
-        split_counts = freeze_global_split(labels, config, processed)
+        split_counts = freeze_grouped_split(labels, new_conflicts, config, processed)
         logger.info("Frozen stratified global split saved: %s", {name: sum(counts.values()) for name, counts in split_counts.items()})
         tags = np.load(processed / "split_membership.npy", mmap_mode="r", allow_pickle=False)
-        duplicates = auditor.finish(labels, tags, len(CLASS_LABELS), logger)
-        logger.info("Duplicate audit complete: %s", json.dumps(duplicates))
+        for group in duplicates["conflict_groups"]:
+            group["labels"] = labels[group["row_indices"]].tolist()
+            group["split"] = SPLIT_NAMES[int(tags[group["row_indices"][0]])]
         scaler = fit_training_scaler(raw_paths["features"], tags, len(columns), chunk_size)
         logger.info("StandardScaler.partial_fit completed on %s training records only", int(scaler.n_samples_seen_))
         required_space = accepted_total * len(columns) * 4 + 256 * 1024**2
@@ -461,30 +551,40 @@ def preprocess(config: Config, logger: logging.Logger | None = None) -> Preproce
         _wrap_npy(raw_paths["features"], processed / "X_raw.npy", np.float32, (accepted_total, len(columns)))
         _wrap_npy(raw_paths["source_files"], processed / "source_file_ids.npy", np.uint16, (accepted_total,))
         _wrap_npy(raw_paths["source_rows"], processed / "source_row_numbers.npy", np.uint64, (accepted_total,))
-        labels._mmap.close()
-        tags._mmap.close()
+        # Save the fitted scaler even if the final equality check fails.
         joblib.dump(scaler, processed / "scaler.pkl")
         joblib.dump(fixed_label_encoder(), processed / "label_encoder.pkl")
         _write_json(processed / "label_map.json", {"classes": [{"id": i, "label": label} for i, label in enumerate(CLASS_LABELS)]})
         for name in ("scaler.pkl", "label_encoder.pkl", "label_map.json"):
             shutil.copyfile(processed / name, run_dir / name)
+        overlap = {}
+        for kind in ("raw", "scaled"):
+            logger.info("Checking exact %s float32 equality across all three splits", kind)
+            overlap[kind] = audit_split_overlap(processed / f"X_{kind}.npy", tags, scratch, chunk_size, logger)
+        _write_json(run_dir / "split_overlap.json", overlap)
+        logger.info("Cross-split float32 vectors: raw=%s scaled=%s", overlap["raw"]["cross_split_vectors"], overlap["scaled"]["cross_split_vectors"])
+        disjoint = all(report["disjoint"] for report in overlap.values())
+        labels._mmap.close()
+        tags._mmap.close()
         scratch.rmdir()
         artifacts = {path.name: {"size_bytes": path.stat().st_size, "sha256": _sha256(path)}
                      for path in sorted(processed.iterdir()) if path.is_file()}
         monitor.stop()
         manifest = {
-            "format_version": 1, "status": "complete", "raw_dir": str(config.data.raw_dir),
+            "format_version": 2, "status": "complete" if disjoint else "failed_split_overlap", "raw_dir": str(config.data.raw_dir),
             "processed_dir": str(processed), "run_dir": str(run_dir),
             "processing_config": _processing_config(config), "source_file_count": len(sources),
             "feature_count": len(columns), "feature_columns": columns, "class_labels": list(CLASS_LABELS),
             "files": file_manifests, "input_rows": sum(file["input_rows"] for file in file_manifests),
-            "accepted_rows": accepted_total, "rejected_rows": sum(file["rejected_rows"] for file in file_manifests),
+            "accepted_rows": accepted_total, "cleaning_accepted_rows": cleaning_accepted_total,
+            "duplicate_rows_removed": duplicates["removed_rows"], "rejected_rows": sum(file["rejected_rows"] for file in file_manifests),
             "rejected_by_reason": {reason: sum(file["rejected_by_reason"][reason] for file in file_manifests) for reason in REJECTION_REASONS},
             "per_class_counts": {label: int(class_counts[i]) for i, label in enumerate(CLASS_LABELS)},
-            "split": {"seed": config.experiment.seed, "algorithm": "PCG64 seeded per-class shuffle; largest-remainder stratified quotas; train=floor(N*train), validation=floor(N*validation), test=remainder",
+            "split": {"seed": config.experiment.seed, "algorithm": "PCG64; largest-remainder stratified quotas; seeded constrained assignment of conflicting-vector groups; per-class singleton shuffle; train=floor(N*train), validation=floor(N*validation), test=remainder",
                       "frozen_before_scaler_fit": True, "counts": {name: sum(counts.values()) for name, counts in split_counts.items()}, "per_class_counts": split_counts},
-            "cleaning": {"imputation": "none; incomplete records rejected", "reason_priority": list(REJECTION_REASONS), "duplicates_removed": False},
+            "cleaning": {"imputation": "none; incomplete records rejected", "reason_priority": list(REJECTION_REASONS), "duplicates_removed": True},
             "duplicates": duplicates,
+            "split_overlap": overlap,
             "scaler_fit": {"method": "StandardScaler.partial_fit", "split": "train", "rows": int(scaler.n_samples_seen_), "input_dtype": "float32"},
             "resources": {"ram_total_bytes": memory.total, "ram_available_bytes_at_start": memory.available,
                           "estimated_peak_bytes": ESTIMATED_PEAK_BYTES, "effective_chunk_rows": chunk_size,
@@ -495,11 +595,19 @@ def preprocess(config: Config, logger: logging.Logger | None = None) -> Preproce
         _write_json(processed / "dataset_manifest.json", manifest)
         _write_json(run_dir / "dataset_manifest.json", manifest)
         _write_json(run_dir / "preprocess_summary.json", {key: manifest[key] for key in ("accepted_rows", "rejected_rows", "split", "duplicates", "resources")})
+        if not disjoint:
+            raise GlobalSplitError("Raw or scaled float32 inputs overlap across splits; see split_overlap.json. No rows or splits were silently changed")
         return PreprocessResult(processed, run_dir, manifest)
     except Exception as exc:
-        _write_json(run_dir / "failure.json", {"status": "failed", "error_type": type(exc).__name__, "message": str(exc), "runtime_seconds": time.perf_counter() - started})
+        if monitor.thread.is_alive():
+            monitor.stop()
+        _write_json(run_dir / "failure.json", {"status": "failed", "error_type": type(exc).__name__, "message": str(exc),
+                    "runtime_seconds": time.perf_counter() - started, "peak_memory_bytes": monitor.peak_bytes})
         raise
     finally:
+        for array in (labels, tags):
+            if array is not None and not array._mmap.closed:
+                array._mmap.close()
         for handle in handles.values():
             handle.close()
         auditor.close()

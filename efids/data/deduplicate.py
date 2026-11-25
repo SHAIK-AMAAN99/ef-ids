@@ -1,0 +1,231 @@
+"""Exact raw-float32 deduplication and split-overlap checks with bounded memory."""
+
+from __future__ import annotations
+
+import hashlib
+import heapq
+import itertools
+import sqlite3
+from pathlib import Path
+
+import numpy as np
+
+from efids.data.audit import HASH_DTYPE, SORT_ROWS
+from efids.data.errors import ArtifactError
+
+
+def canonical_float32(values):
+    """Numeric float32 equality: normalize signed zero, retain all other bits."""
+    result = np.array(values, dtype="<f4", order="C", copy=True)
+    if not np.isfinite(result).all():
+        raise ArtifactError("Float32 equality requires finite inputs")
+    result[result == 0] = 0.0
+    return result
+
+
+class Float32Index:
+    """Externally sort fingerprints; verify complete bytes on every hash match.
+
+    A true fingerprint collision spills to SQLite instead of keeping an
+    unbounded dictionary in RAM. Hashes alone never decide vector equality.
+    """
+
+    def __init__(self, directory: Path, n_features: int, *, sort_rows=SORT_ROWS,
+                 digest_function=None):
+        self.directory = directory
+        self.n_features = n_features
+        self.sort_rows = sort_rows
+        self.digest = digest_function or (lambda b: hashlib.blake2b(b, digest_size=16).digest())
+        self.path = directory / "fingerprints.bin"
+        self.stream = self.path.open("wb")
+        self.rows = 0
+
+    def append(self, values):
+        canonical = canonical_float32(values)
+        if canonical.ndim != 2 or canonical.shape[1] != self.n_features:
+            raise ArtifactError("Fingerprint input has the wrong feature shape")
+        records = np.empty(len(canonical), dtype=HASH_DTYPE)
+        for i, row in enumerate(canonical):
+            records[i] = (np.void(self.digest(row.tobytes())), self.rows + i)
+        records.tofile(self.stream)
+        self.rows += len(canonical)
+
+    def close(self):
+        self.stream.close()
+
+    @staticmethod
+    def _records(path):
+        with path.open("rb") as stream:
+            while True:
+                block = np.fromfile(stream, dtype=HASH_DTYPE, count=4096)
+                if not len(block):
+                    return
+                for record in block:
+                    yield record["digest"].tobytes(), int(record["row_id"])
+
+    def groups(self, raw_path, categories, n_categories, logger=None):
+        """Yield (first source index per category, copy counts) for exact vectors.
+
+        raw_path is a headerless float32 file in source order. Category can be
+        a label (deduplication) or split ID (overlap auditing).
+        """
+        self.close()
+        if len(categories) != self.rows:
+            raise ArtifactError("Fingerprint and category row counts differ")
+        runs = []
+        with self.path.open("rb") as stream:
+            while True:
+                block = np.fromfile(stream, dtype=HASH_DTYPE, count=self.sort_rows)
+                if not len(block):
+                    break
+                block.sort(order=["digest", "row_id"])
+                path = self.directory / f"sort-{len(runs):04d}.bin"
+                block.tofile(path)
+                runs.append(path)
+        self.path.unlink()
+        readers = [self._records(path) for path in runs]
+        merged = heapq.merge(*readers)
+        collision_path = self.directory / "collisions.sqlite"
+        connection = None
+        processed = 0
+        next_notice = 1_000_000
+        try:
+            with raw_path.open("rb") as source:
+                def row_key(row_id):
+                    source.seek(row_id * self.n_features * 4)
+                    value = source.read(self.n_features * 4)
+                    if len(value) != self.n_features * 4:
+                        raise ArtifactError("Incomplete float32 equality cache")
+                    # The stored cache may preserve a negative zero.
+                    row = np.frombuffer(value, dtype="<f4")
+                    return canonical_float32(row).tobytes() if (row == 0).any() else value
+
+                for _, group in itertools.groupby(merged, key=lambda r: r[0]):
+                    first = next(group)[1]
+                    firsts = np.full(n_categories, -1, dtype=np.int64)
+                    counts = np.zeros(n_categories, dtype=np.int64)
+                    category = int(categories[first])
+                    firsts[category], counts[category] = first, 1
+                    second = next(group, None)
+                    size = 1
+                    spilled = False
+                    if second is not None:
+                        key = row_key(first)
+                        for _, row_id in itertools.chain([second], group):
+                            other = row_key(row_id)
+                            category = int(categories[row_id])
+                            size += 1
+                            if not spilled and key == other:
+                                if not counts[category]:
+                                    firsts[category] = row_id
+                                counts[category] += 1
+                                continue
+                            if not spilled:
+                                if connection is None:
+                                    connection = sqlite3.connect(collision_path)
+                                    connection.execute("PRAGMA cache_size=-16384")
+                                    connection.execute("CREATE TABLE bucket (features BLOB, category INTEGER, first_id INTEGER, n INTEGER, PRIMARY KEY(features,category)) WITHOUT ROWID")
+                                for c in np.flatnonzero(counts):
+                                    connection.execute("INSERT INTO bucket VALUES (?,?,?,?)", (key, int(c), int(firsts[c]), int(counts[c])))
+                                spilled = True
+                            connection.execute("INSERT INTO bucket VALUES (?,?,?,1) ON CONFLICT(features,category) DO UPDATE SET first_id=min(first_id,excluded.first_id),n=n+1", (other, category, row_id))
+                    if spilled:
+                        query = connection.execute("SELECT features,category,first_id,n FROM bucket ORDER BY features")
+                        for _, exact in itertools.groupby(query, key=lambda r: r[0]):
+                            exact_firsts = np.full(n_categories, -1, dtype=np.int64)
+                            exact_counts = np.zeros(n_categories, dtype=np.int64)
+                            for _, c, row_id, count in exact:
+                                exact_firsts[c], exact_counts[c] = row_id, count
+                            yield exact_firsts, exact_counts
+                        connection.execute("DELETE FROM bucket")
+                        connection.commit()
+                    else:
+                        yield firsts, counts
+                    processed += size
+                    if logger and processed >= next_notice:
+                        logger.info("Exact float32 groups: %s/%s rows checked", processed, self.rows)
+                        next_notice = processed + 1_000_000
+        finally:
+            merged.close()
+            for reader in readers:
+                reader.close()
+            if connection is not None:
+                connection.close()
+            for path in runs + [collision_path]:
+                if path.exists():
+                    path.unlink()
+
+
+def deduplicate(index, raw_path, labels, n_classes, logger=None):
+    """Keep the first occurrence of each (raw float32 vector, label)."""
+    keep = np.zeros(len(labels), dtype=bool)
+    conflicts = []
+    unique_vectors = 0
+    counts = np.zeros(n_classes, dtype=np.int64)
+    original = np.bincount(labels, minlength=n_classes)
+    cross_label_source_rows = 0
+    for firsts, copies in index.groups(raw_path, labels, n_classes, logger):
+        representatives = firsts[firsts >= 0]
+        keep[representatives] = True
+        counts += copies > 0
+        unique_vectors += 1
+        if len(representatives) > 1:
+            conflicts.append(representatives.tolist())
+            cross_label_source_rows += int(copies.sum())
+    stats = {
+        "comparison": "raw features cast to float32 before scaling; signed zeros equal",
+        "scope": "all devices and classes; one representative per (vector,label)",
+        "representative": "first accepted source row in documented device/file order",
+        "input_rows": len(labels), "unique_feature_rows": unique_vectors,
+        "unique_labeled_rows": int(keep.sum()), "removed_rows": int((~keep).sum()),
+        "per_class_input_rows": original.tolist(), "per_class_retained_rows": counts.tolist(),
+        "cross_label_feature_groups": len(conflicts),
+        "cross_label_source_rows": cross_label_source_rows,
+        "cross_label_retained_rows": sum(map(len, conflicts)),
+    }
+    return keep, conflicts, stats
+
+
+def audit_split_overlap(path, tags, directory, chunk_size, logger=None, *, digest_function=None):
+    """Independently check all three split pairs on final float32 inputs."""
+    header = np.load(path, mmap_mode="r", allow_pickle=False)
+    shape, offset, dtype = header.shape, header.offset, header.dtype
+    header._mmap.close()
+    if len(shape) != 2 or dtype != np.float32 or shape[0] != len(tags):
+        raise ArtifactError("Overlap audit requires aligned float32 features and split tags")
+    raw_path = directory / "audit.f32"
+    index = Float32Index(directory, shape[1], digest_function=digest_function)
+    try:
+        # Sequential reads keep the working set bounded; mapping the whole
+        # feature matrix can retain gigabytes of recently touched file pages.
+        with path.open("rb") as source, raw_path.open("wb") as stream:
+            source.seek(offset)
+            for start in range(0, shape[0], chunk_size):
+                rows = min(chunk_size, shape[0] - start)
+                block = np.fromfile(source, dtype=np.float32, count=rows * shape[1])
+                if block.size != rows * shape[1]:
+                    raise ArtifactError("Incomplete feature array during overlap audit")
+                canonical = canonical_float32(block.reshape(-1, shape[1]))
+                canonical.tofile(stream)
+                index.append(canonical)
+        pairs = {name: {"vectors": 0, "rows": 0} for name in ("train_validation", "train_test", "validation_test")}
+        overlaps = shared_rows = unique_vectors = 0
+        examples = []
+        for firsts, counts in index.groups(raw_path, tags, 3, logger):
+            unique_vectors += 1
+            if int((counts > 0).sum()) > 1:
+                overlaps += 1
+                shared_rows += int(counts.sum())
+                if len(examples) < 20:
+                    examples.append({"first_row_indices": firsts.tolist(), "split_row_counts": counts.tolist()})
+            for name, (a, b) in zip(pairs, ((0, 1), (0, 2), (1, 2))):
+                if counts[a] and counts[b]:
+                    pairs[name]["vectors"] += 1
+                    pairs[name]["rows"] += int(counts[a] + counts[b])
+        return {"comparison": "exact numeric float32; signed zeros equal; labels ignored",
+                "audited_rows": shape[0], "unique_vectors": unique_vectors,
+                "cross_split_vectors": overlaps, "cross_split_rows": shared_rows,
+                "pairs": pairs, "examples": examples, "disjoint": overlaps == 0}
+    finally:
+        index.close()
+        raw_path.unlink(missing_ok=True)
