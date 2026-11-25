@@ -35,3 +35,7 @@ class ArtifactError(PreprocessingError):
 
 class ResourceError(PreprocessingError):
     pass
+
+
+class PartitionError(PreprocessingError):
+    """The frozen training set cannot satisfy the client partition requirements."""
