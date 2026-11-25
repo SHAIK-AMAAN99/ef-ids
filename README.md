@@ -3,10 +3,10 @@
 Explainable Federated Intrusion Detection System for IoT Networks, a B.E.
 final-year project using the real N-BaIoT dataset (Meidan et al., 2018).
 
-Implementation status: **step 2, typed configuration loader complete**.
-Data processing, training, evaluation, SHAP, and the web app will be implemented
-in the subsequent approved steps. The pipeline commands below are the required
-interfaces and are not executable yet. No training or prediction results have
+Implementation status: **step 3, configuration and IM1 preprocessing implemented**.
+Training, evaluation, SHAP, and the web app will be implemented in subsequent
+approved steps. The preprocessing command is available; the remaining pipeline
+commands below are planned interfaces. No training or prediction results have
 been generated.
 
 ## Setup
@@ -76,6 +76,78 @@ the user's approval. The default configuration requests all eligible records.
 
 Root `data/` and `runs/` are ignored by Git. The source package `efids/data/`
 is tracked.
+
+## Preprocessing (IM1)
+
+```powershell
+.\.venv\Scripts\python.exe -m efids.preprocess --config configs/experiment.yaml
+```
+
+The command verifies the entire expected directory layout and the 115-column
+schema before writing artifacts. Every file must use the same column order.
+It reads every record in chunks of at most 8,192 rows (also bounded by
+`data.chunk_size`), retains float32 model inputs, and fits `StandardScaler`
+using `partial_fit` on training records only. Non-numeric, missing, infinite,
+and float32-overflow records are rejected. Infinity is converted to missing;
+there is no imputation. The manifest records mutually exclusive rejection
+reasons in that priority order, along with accepted and input counts per file.
+No subsampling is implemented or enabled.
+
+The global split is frozen **after cleaning and before scaler fitting**.
+PCG64 with seed 42 shuffles each class, with largest-remainder stratified quotas.
+Global train and validation sizes are the floors of their configured proportions;
+test receives the remainder. Every class must appear in all three splits.
+Step 4 will reuse these saved indices and add client partitioning only.
+
+The fixed class IDs are:
+
+| ID | Class |
+|---:|---|
+| 0 | Benign |
+| 1 | Gafgyt: Combo |
+| 2 | Gafgyt: Junk |
+| 3 | Gafgyt: Scan |
+| 4 | Gafgyt: TCP |
+| 5 | Gafgyt: UDP |
+| 6 | Mirai: ACK |
+| 7 | Mirai: Scan |
+| 8 | Mirai: SYN |
+| 9 | Mirai: UDP |
+| 10 | Mirai: UDPplain |
+
+An exact duplicate means equal numeric feature values as parsed to float64,
+before float32 conversion; signed zeros compare equal. This compares numeric
+records rather than CSV text formatting. The audit uses temporary canonical
+float64 bytes, externally sorted fingerprints, and complete byte comparisons
+for every repeated fingerprint. Hash collisions are resolved on disk and cannot
+create false duplicates. The temporary audit data is removed after counting;
+the final feature arrays are float32. Duplicates are **retained**.
+
+The audit separately reports feature duplicates, duplicates including the
+class ID, feature groups with multiple labels, and train/test overlap with and
+without matching labels. "Excess rows" means the sum of group size minus one.
+Shared-row counts include train and test members; pair counts enumerate
+train/test matching pairs or differing-label pairs. These definitions avoid
+confusing pairs, groups, and excess rows.
+
+Prepared artifacts are under `data/processed/nbaiot_default/`:
+`X_raw.npy`, `X_scaled.npy`, `y.npy`, `train_indices.npy`,
+`validation_indices.npy`, `test_indices.npy`, `split_membership.npy`, source
+file IDs and one-based logical CSV record numbers, the scaler, label encoder,
+and label map. The manifest contains source SHA-256 hashes, per-file counts,
+per-class split counts, duplicate counts, artifact checksums, runtime, and
+measured process peak memory. Feature files are written sequentially; future
+training can load them with NumPy memory mapping.
+
+`runs/nbaiot_default_preprocess/` stores the resolved config, manifest, scaler,
+label encoder, label map, summary JSON, and log. A repeat command verifies
+artifact hashes and source size/modification metadata before reusing the cache;
+it preserves the original frozen splits. Changed processing settings or an
+incomplete cache produce a named error instead of overwriting results.
+
+Exact duplicates across held-out splits and identical features with different
+labels can affect later evaluation. Their measured counts must accompany
+reported model results; removing them requires approval and a new experiment.
 
 ## Planned experiment
 

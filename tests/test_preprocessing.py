@@ -1,0 +1,269 @@
+"""IM1 checks on synthetic fixtures; the real dataset is never modified."""
+
+import hashlib
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+import pytest
+import yaml
+
+from efids.config import DEFAULT_CONFIG_PATH, load_config
+from efids.data.audit import DuplicateAuditor, canonical_rows
+from efids.data.errors import ArtifactError, DatasetLayoutError, GlobalSplitError, MissingSourceFileError, ResourceError, SchemaError, UnknownLabelError
+from efids.data.preprocess import (
+    ATTACK_LABELS, CLASS_LABELS, DEVICES, NO_MIRAI, clean_chunk,
+    fit_training_scaler, fixed_label_encoder, freeze_global_split,
+    inspect_sources, label_for_path, preprocess, verify_prepared,
+)
+from efids.preprocess import main
+
+
+def fixture_config(tmp_path, raw_dir):
+    document = yaml.safe_load(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"))
+    document["experiment"].update(name="fixture", runs_dir=str(tmp_path / "runs"))
+    document["data"].update(raw_dir=str(raw_dir), processed_dir=str(tmp_path / "processed"), chunk_size=17)
+    path = tmp_path / "fixture.yaml"
+    path.write_text(yaml.safe_dump(document), encoding="utf-8")
+    return load_config(path)
+
+
+@pytest.fixture
+def dataset(tmp_path):
+    raw = tmp_path / "raw"
+    columns = [f"feature_{i}" for i in range(115)]
+    paths = []
+    for device in DEVICES:
+        directory = raw / device
+        directory.mkdir(parents=True)
+        paths.append(directory / "benign_traffic.csv")
+        for family in ATTACK_LABELS:
+            if family == "mirai_attacks" and device in NO_MIRAI:
+                continue
+            folder = directory / family
+            folder.mkdir()
+            paths.extend(folder / (name + ".csv") for name in ATTACK_LABELS[family])
+    for index, path in enumerate(paths):
+        values = np.random.default_rng(index).normal(size=(12, 115))
+        pd.DataFrame(values, columns=columns).to_csv(path, index=False)
+    (raw / "demonstrate_structure.csv").write_text("ignored\n", encoding="utf-8")
+    return raw, paths, columns
+
+
+def test_layout_and_fixed_class_order(dataset):
+    raw, paths, columns = dataset
+    sources, actual_columns = inspect_sources(raw)
+    assert len(sources) == len(paths)
+    assert actual_columns == columns
+    assert set(source.label_id for source in sources) == set(range(11))
+    assert label_for_path(Path("gafgyt_attacks/scan.csv")) == 3
+    assert label_for_path(Path("mirai_attacks/scan.csv")) == 7
+    assert label_for_path(Path("gafgyt_attacks/udp.csv")) == 5
+    assert label_for_path(Path("mirai_attacks/udp.csv")) == 9
+    encoder = fixed_label_encoder()
+    np.testing.assert_array_equal(encoder.transform(CLASS_LABELS), np.arange(11))
+    np.testing.assert_array_equal(encoder.inverse_transform(np.arange(11)), CLASS_LABELS)
+
+
+def test_missing_feature_is_a_schema_error(dataset):
+    raw, paths, _ = dataset
+    frame = pd.read_csv(paths[0]).iloc[:, :-1]
+    frame.to_csv(paths[0], index=False)
+    with pytest.raises(SchemaError, match="expected 115 features, got 114"):
+        inspect_sources(raw)
+
+
+def test_changed_column_order_is_a_schema_error(dataset):
+    raw, paths, _ = dataset
+    frame = pd.read_csv(paths[1])
+    reordered = [frame.columns[1], frame.columns[0], *frame.columns[2:]]
+    frame[reordered].to_csv(paths[1], index=False)
+    with pytest.raises(SchemaError, match="column order differs"):
+        inspect_sources(raw)
+
+
+def test_missing_source_file_is_named(dataset):
+    raw, paths, _ = dataset
+    paths[0].unlink()
+    with pytest.raises(MissingSourceFileError, match="Missing source file"):
+        inspect_sources(raw)
+
+
+def test_missing_dataset_folder(tmp_path):
+    with pytest.raises(DatasetLayoutError, match="Dataset folder is missing"):
+        inspect_sources(tmp_path / "missing")
+
+
+def test_unknown_label_is_named(dataset):
+    raw, paths, _ = dataset
+    path = next(path for path in paths if path.parent.name == "gafgyt_attacks")
+    (path.parent / "unknown.csv").write_text("unknown\n", encoding="utf-8")
+    with pytest.raises(UnknownLabelError, match="Unknown attack"):
+        inspect_sources(raw)
+
+
+def test_non_finite_and_unrepairable_records_are_removed():
+    frame = pd.DataFrame(np.ones((6, 115)), dtype=object)
+    frame.iloc[1, 0] = np.nan
+    frame.iloc[2, 1] = np.inf
+    frame.iloc[3, 2] = "not_numeric"
+    frame.iloc[4, 3] = 1e100
+    values64, values32, keep, reasons = clean_chunk(frame)
+    assert keep.tolist() == [True, False, False, False, False, True]
+    assert reasons == {"non_numeric": 1, "missing_value": 1, "infinite_value": 1, "float32_overflow": 1}
+    assert values32.shape == (2, 115)
+    assert values32.dtype == np.float32
+    assert values64.dtype == np.float64
+    assert np.isfinite(values32).all()
+
+
+def test_reason_counts_do_not_double_count_records():
+    frame = pd.DataFrame([[np.nan, np.inf, "bad"]], dtype=object)
+    _, _, keep, reasons = clean_chunk(frame)
+    assert not keep.any()
+    assert sum(reasons.values()) == 1
+    assert reasons["non_numeric"] == 1
+
+
+def make_split(tmp_path):
+    config = fixture_config(tmp_path, tmp_path / "raw")
+    labels = np.repeat(np.arange(11, dtype=np.uint8), 10)
+    directory = tmp_path / "split"
+    directory.mkdir()
+    counts = freeze_global_split(labels, config, directory)
+    return config, labels, directory, counts
+
+
+def test_global_split_is_stratified_disjoint_complete_and_reproducible(tmp_path):
+    config, labels, directory, counts = make_split(tmp_path)
+    indices = [np.load(directory / f"{name}_indices.npy") for name in ("train", "validation", "test")]
+    np.testing.assert_array_equal(np.sort(np.concatenate(indices)), np.arange(len(labels)))
+    assert len(np.unique(np.concatenate(indices))) == len(labels)
+    assert [len(value) for value in indices] == [88, 11, 11]
+    for name, selection in zip(("train", "validation", "test"), indices):
+        assert set(labels[selection]) == set(range(11))
+        assert sum(counts[name].values()) == len(selection)
+    second = tmp_path / "second"
+    second.mkdir()
+    freeze_global_split(labels, config, second)
+    for name, selection in zip(("train", "validation", "test"), indices):
+        np.testing.assert_array_equal(selection, np.load(second / f"{name}_indices.npy"))
+
+
+def test_impossible_stratified_split_has_clear_error(tmp_path):
+    config = fixture_config(tmp_path, tmp_path / "raw")
+    with pytest.raises(GlobalSplitError, match="Every class needs records"):
+        freeze_global_split(np.repeat(np.arange(11, dtype=np.uint8), 2), config, tmp_path)
+
+
+def test_scaler_partial_fit_uses_training_rows_only(tmp_path):
+    _, labels, directory, _ = make_split(tmp_path)
+    tags = np.load(directory / "split_membership.npy")
+    values = np.arange(len(labels) * 115, dtype=np.float32).reshape(-1, 115) / 1000
+    values[tags != 0] = 1e6
+    raw = tmp_path / "features.f32"
+    values.tofile(raw)
+    scaler = fit_training_scaler(raw, tags, 115, 7)
+    training = values[tags == 0].astype(np.float64)
+    np.testing.assert_allclose(scaler.mean_, training.mean(axis=0), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(scaler.var_, training.var(axis=0), rtol=1e-12, atol=1e-12)
+    assert int(scaler.n_samples_seen_) == len(training)
+    assert not np.allclose(scaler.mean_, values.astype(np.float64).mean(axis=0))
+
+
+@pytest.mark.parametrize("force_collision", [False, True])
+def test_exact_duplicates_conflicts_and_train_test_overlap(tmp_path, force_collision):
+    values = np.array([[1, 2], [1, 2], [1, 2], [1, 2], [3, 4], [3, 4], [5, 6], [1 + 1e-8, 2]], dtype=np.float64)
+    labels = np.array([0, 0, 1, 1, 0, 0, 2, 0], dtype=np.uint8)
+    tags = np.array([0, 2, 2, 1, 0, 0, 2, 2], dtype=np.uint8)
+    kwargs = {"digest_function": lambda value: bytes(16)} if force_collision else {}
+    auditor = DuplicateAuditor(tmp_path, 2, sort_rows=2, **kwargs)
+    auditor.append(values[:3])
+    auditor.append(values[3:])
+    stats = auditor.finish(labels, tags, 3)
+    assert stats["feature_duplicate_groups"] == 2
+    assert stats["feature_duplicate_excess_rows"] == 4
+    assert stats["labeled_duplicate_groups"] == 3
+    assert stats["labeled_duplicate_excess_rows"] == 3
+    assert stats["train_test_shared_feature_groups"] == 1
+    assert stats["train_test_shared_labeled_groups"] == 1
+    assert stats["train_test_identical_feature_pairs"] == 2
+    assert stats["train_test_identical_labeled_pairs"] == 1
+    assert stats["cross_label_feature_groups"] == 1
+    assert stats["cross_label_rows"] == 4
+    assert stats["cross_label_pairs"] == 4
+    assert stats["unique_feature_rows"] == 4
+    assert stats["unique_labeled_rows"] == 5
+    assert stats["fingerprint_collision_groups"] == int(force_collision)
+    np.testing.assert_array_equal(values[0].astype(np.float32), values[-1].astype(np.float32))
+
+
+def test_canonical_numeric_equality_handles_signed_zero():
+    assert canonical_rows(np.array([[0.0, 1.0]])).tobytes() == canonical_rows(np.array([[-0.0, 1.0]])).tobytes()
+
+
+def test_preprocessing_writes_verifiable_manifest_and_artifacts(tmp_path, dataset, monkeypatch):
+    raw, paths, columns = dataset
+    frame = pd.read_csv(paths[0], float_precision="round_trip")
+    bad = pd.DataFrame(np.zeros((2, 115)), columns=columns)
+    bad.iloc[0, 0] = np.nan
+    bad.iloc[1, 0] = np.inf
+    pd.concat([frame, bad], ignore_index=True).to_csv(paths[0], index=False)
+    before = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
+    config = fixture_config(tmp_path, raw)
+    result = preprocess(config)
+    manifest = verify_prepared(result.processed_dir)
+    assert manifest["source_file_count"] == len(paths)
+    assert manifest["input_rows"] == len(paths) * 12 + 2
+    assert manifest["accepted_rows"] == len(paths) * 12
+    assert manifest["rejected_rows"] == 2
+    assert manifest["rejected_by_reason"]["missing_value"] == 1
+    assert manifest["rejected_by_reason"]["infinite_value"] == 1
+    assert manifest["duplicates"]["removed_rows"] == 0
+    assert manifest["split"]["frozen_before_scaler_fit"] is True
+    assert manifest["scaler_fit"]["rows"] == manifest["split"]["counts"]["train"]
+    assert manifest["resources"]["runtime_seconds"] > 0
+    assert manifest["resources"]["peak_memory_bytes"] > 0
+    for source in manifest["files"]:
+        assert source["sha256"] == before[raw / source["path"]]
+        assert source["input_rows"] == source["accepted_rows"] + source["rejected_rows"]
+    for label in CLASS_LABELS:
+        assert sum(manifest["split"]["per_class_counts"][name][label] for name in ("train", "validation", "test")) == manifest["per_class_counts"][label]
+    for name in ("X_raw.npy", "X_scaled.npy"):
+        values = np.load(result.processed_dir / name)
+        assert values.dtype == np.float32
+        assert values.shape == (manifest["accepted_rows"], 115)
+        assert np.isfinite(values).all()
+    scaler = joblib.load(result.processed_dir / "scaler.pkl")
+    encoder = joblib.load(result.processed_dir / "label_encoder.pkl")
+    assert scaler.n_features_in_ == 115
+    np.testing.assert_array_equal(encoder.classes_, CLASS_LABELS)
+    assert json.loads((result.run_dir / "dataset_manifest.json").read_text()) == manifest
+    assert (result.run_dir / "resolved_config.yaml").is_file()
+    assert not (result.processed_dir / "_scratch").exists()
+    assert before == {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
+    train_path = result.processed_dir / "train_indices.npy"
+    frozen_hash = hashlib.sha256(train_path.read_bytes()).hexdigest()
+    monkeypatch.setattr("efids.data.preprocess.fit_training_scaler", lambda *args: pytest.fail("Reused data must not refit the scaler"))
+    reused = preprocess(config)
+    assert reused.reused
+    assert hashlib.sha256(train_path.read_bytes()).hexdigest() == frozen_hash
+    with (result.processed_dir / "X_scaled.npy").open("r+b") as stream:
+        stream.seek(-1, 2)
+        stream.write(b"x")
+    with pytest.raises(ArtifactError, match="checksum mismatch"):
+        verify_prepared(result.processed_dir)
+
+
+def test_no_unapproved_subsampling(tmp_path):
+    config = fixture_config(tmp_path, tmp_path / "raw")
+    config = replace(config, data=replace(config.data, subsample=100))
+    with pytest.raises(ResourceError, match="Subsampling is disabled"):
+        preprocess(config)
+
+
+def test_command_returns_nonzero_for_missing_config(tmp_path):
+    assert main(["--config", str(tmp_path / "missing.yaml")]) == 1
