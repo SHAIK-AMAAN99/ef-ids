@@ -1,0 +1,9 @@
+﻿data/
+runs/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.pt
+*.pkl
+*.npz
