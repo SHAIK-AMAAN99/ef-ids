@@ -3,8 +3,8 @@
 Explainable Federated Intrusion Detection System for IoT Networks, a B.E.
 final-year project using the real N-BaIoT dataset (Meidan et al., 2018).
 
-Implementation status: **step 1, package skeleton only**. Configuration loading,
-data processing, training, evaluation, SHAP, and the web app will be implemented
+Implementation status: **step 2, typed configuration loader complete**.
+Data processing, training, evaluation, SHAP, and the web app will be implemented
 in the subsequent approved steps. The pipeline commands below are the required
 interfaces and are not executable yet. No training or prediction results have
 been generated.
@@ -32,6 +32,32 @@ and pip dependencies, using `python -m pip freeze --all`.
 The environment checks verified Python 3.11.9, PyTorch 2.5.1, Flower 1.13.1,
 SHAP 0.46.0, scikit-learn 1.5.2, and Flask 3.1.0. Dependency imports are
 covered by the step 1 smoke tests.
+
+## Configuration
+
+Load the supplied configuration in Python:
+
+```python
+from efids.config import load_config
+
+config = load_config("configs/experiment.yaml")
+print(config.federated.rounds)
+snapshot = config.to_dict()
+```
+
+Each section is a frozen dataclass. All keys are required; unknown, duplicate,
+or missing keys raise `ConfigError`, as do incorrect types, non-finite numbers,
+invalid ranges, and inconsistent feature/class dimensions. Numeric strings
+and booleans are not accepted as integers or learning rates. The loader requires
+split ratios to sum to one within an absolute tolerance of `1e-9`.
+
+A relative config-file argument is relative to the working directory.
+Paths inside the YAML resolve against the repository root, even when the
+config file is elsewhere. `load_config()` locates the default YAML independently
+of the working directory. `to_dict()` returns a serializable config snapshot
+with absolute paths that can be loaded again. Loading checks settings without
+reading CSVs or creating directories; output paths inside the raw dataset
+directory are rejected.
 
 ## Dataset
 
