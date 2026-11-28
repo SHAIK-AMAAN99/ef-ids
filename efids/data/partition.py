@@ -207,7 +207,7 @@ def run_partition(config: Config, logger=None, *, from_diagnostic=None) -> dict:
                     clients.append(np.load(path, allow_pickle=False))
                 validate_client_partition(clients, train, labels)
                 logger.info("Reused verified client partition")
-                return report
+                return {**report, "output_dir": str(output)}
             output.mkdir(parents=True)
             handler = logging.FileHandler(output / "partition.log", encoding="utf-8")
             handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))

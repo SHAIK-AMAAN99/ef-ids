@@ -15,7 +15,7 @@ import psutil
 import yaml
 from sklearn.preprocessing import StandardScaler
 
-from efids.config import Config
+from efids.config import Config, saved_settings_match
 from efids.data.deduplicate import audit_split_overlap, audit_test_input_overlap, save_test_input_matches, scaled_overlap_warnings
 from efids.data.errors import ArtifactError, GlobalSplitError, ResourceError
 from efids.data.preprocess import (
@@ -120,11 +120,12 @@ def finalize_saved(config: Config, verification_report, saved_scaler, logger=Non
         candidate = json.loads((processed / "dataset_manifest.json").read_text(encoding="utf-8"))
         if candidate.get("status") == "complete":
             verified = verify_prepared(processed)
-            if verified["processing_config"] != _processing_config(config):
+            if not saved_settings_match(verified["processing_config"], _processing_config(config)):
                 raise ArtifactError("Completed cache uses different processing settings")
             return PreprocessResult(processed, run, verified, True)
     proof = json.loads(proof_path.read_text(encoding="utf-8"))
-    if yaml.safe_load((run / "resolved_config.yaml").read_text(encoding="utf-8")) != config.to_dict():
+    saved_config = yaml.safe_load((run / "resolved_config.yaml").read_text(encoding="utf-8"))
+    if not saved_settings_match(saved_config, config.to_dict()):
         raise ArtifactError("Saved resolved config differs; no arrays or splits were regenerated")
     expected = proof.get("prepared_artifact_sha256", {})
     if set(expected) != set(FROZEN_ARRAYS):

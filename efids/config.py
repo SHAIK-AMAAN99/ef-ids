@@ -130,6 +130,24 @@ class Config:
         return _plain_values(result)
 
 
+def saved_settings_match(saved: object, current: dict[str, Any]) -> bool:
+    """Compare a saved snapshot or processing config using the current output locations."""
+    if not isinstance(saved, dict):
+        return False
+    comparable = saved.copy()
+    for section, key in (("data", "processed_dir"), ("experiment", "runs_dir"), ("web", "bundle_dir")):
+        if section not in current:
+            continue  # The processing config contains only the data section of these three.
+        settings = saved.get(section)
+        if not isinstance(settings, dict):
+            return False
+        old_path = settings.get(key)
+        if not isinstance(old_path, str) or not old_path.strip():
+            return False
+        comparable[section] = {**settings, key: current[section][key]}
+    return comparable == current
+
+
 _SECTION_TYPES = {
     "experiment": ExperimentConfig,
     "data": DataConfig,

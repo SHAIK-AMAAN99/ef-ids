@@ -212,7 +212,7 @@ def run_unseen_analysis(config: Config, logger=None) -> dict:
             if _sha256(output / "unseen_test_indices.npy") != report["index_sha256"]:
                 raise ArtifactError("Unseen subset index checksum mismatch")
             logger.info("Reused verified unseen test subset")
-            return report
+            return {**report, "output_dir": str(output)}
         output.mkdir(parents=True)
         scratch = output / "_scratch"
         scratch.mkdir()

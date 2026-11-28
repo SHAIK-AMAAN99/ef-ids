@@ -87,8 +87,8 @@ Independently audit both **raw and scaled float32 inputs**, ignoring labels,
 for train/validation, train/test and validation/test. Scaling may round distinct
 raw vectors to identical inputs. **Raw cross-split overlap still raises
 `GlobalSplitError`**. Scaled overlap is recorded as `ScaledCrossSplitOverlap`
-in the manifest and log; it does not fail preprocessing. Every original row
-and frozen split is retained. This is the user-approved departure from the
+in the manifest and log. This check preserves the deduplicated rows and their
+frozen split assignments. This is the user-approved departure from the
 earlier requirement of fully disjoint model inputs.
 
 Fixed label order:
@@ -123,6 +123,12 @@ label artifacts, overlap report, summary and log. Repeat commands verify hashes
 and source size/modification metadata before reuse. Changed processing settings
 or incomplete output fail instead of overwriting.
 
+After moving the checkout, use `configs/experiment.yaml`. Preprocessing and
+partitioning locate artifacts under its current processed-data and run directories.
+Saved manifests and config snapshots record the paths at the time of the run.
+Preprocessing still checks the raw-data location and processing settings when
+it reuses a cache.
+
 Old `nbaiot_default` data, splits, scaler, partitions and diagnostics remain
 intact. The new experiment replaces the keep-all-rows policy while retaining
 the current raw-deduplicated split. `efids.data.unseen` remains available for
@@ -130,11 +136,17 @@ historical training-only comparisons; the current evaluation protocol also
 excludes validation matches. Exact equality does not establish independent
 flows, devices or times.
 
-The first real `nbaiot_dedup_raw32` run retained 2,278,178 rows and found zero
-raw cross-split vectors, but **341 scaled float32 vectors (1,431 rows) still
-span splits**. It exited non-zero under the earlier policy. The current decision
-accepts those scaled collisions as a warning, without regrouping, removing or
-moving any row. The original failed-attempt logs are retained as history.
+As a departure from the report, `nbaiot_dedup_raw32` deduplicates before the
+split. From **7,062,606** accepted rows it removed **4,784,428** duplicates,
+leaving **2,278,178** labeled rows. These represent **2,278,176 distinct raw
+float32 vectors** because two vectors each have both TCP and UDP labels.
+The earlier audit counted **2,277,013** distinct *scaled* inputs using the
+scaler fitted on the original training split.
+
+The first deduplicated run found zero raw vectors shared across splits and
+**341 scaled float32 vectors (1,431 rows)** shared across splits. It exited
+non-zero under the earlier policy. The finalized run records the scaled
+collisions as a warning and preserves the frozen rows and splits.
 
 ### Full and filtered test evaluation (required in step 7)
 
@@ -153,11 +165,16 @@ matching test vector are recorded. Test-only duplicates are retained.
 These are row offsets into the prepared arrays, ordered as in the frozen
 `test_indices.npy`. They never modify the full test set. `test_input_overlap`
 in the dataset manifest records counts, per-class supports, intersection size
-and index-file names. **Step 7 must report metrics on the full test set and
-again on `test_excluding_training_or_validation_indices.npy`**, using the same
-two global subsets for centralized, federated-global and every client model.
-Report class supports for both views, including TCP and UDP. No test metrics
-have been produced yet.
+and index-file names. Evaluate the centralized model, the federated global
+model and each client model on the same two test sets. The full
+`test_indices.npy` has **227,819 rows**. The filtered
+`test_excluding_training_or_validation_indices.npy` has **227,587 rows**
+after excluding 232 benign rows that match training or validation.
+
+For each model and each test set, report **accuracy, macro F1** (the unweighted
+mean of the 11 class F1 scores), and **precision, recall, F1 and support for
+every class**. Both test sets contain only 10 Gafgyt TCP and 11 Gafgyt UDP
+rows, so individual predictions can noticeably change their scores.
 
 ### Finalizing the saved interrupted experiment
 

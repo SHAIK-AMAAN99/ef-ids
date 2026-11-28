@@ -21,7 +21,7 @@ import psutil
 import yaml
 from sklearn.preprocessing import LabelEncoder, StandardScaler
 
-from efids.config import Config
+from efids.config import Config, saved_settings_match
 from efids.data.deduplicate import (
     Float32Index, audit_split_overlap, audit_test_input_overlap, canonical_float32,
     deduplicate, save_test_input_matches, scaled_overlap_warnings,
@@ -433,7 +433,7 @@ def preprocess(config: Config, logger: logging.Logger | None = None) -> Preproce
     run_dir = config.experiment.runs_dir / f"{config.experiment.name}_preprocess"
     if processed.exists() or run_dir.exists():
         manifest = verify_prepared(processed)
-        if manifest["processing_config"] != _processing_config(config):
+        if not saved_settings_match(manifest["processing_config"], _processing_config(config)):
             raise ArtifactError("Existing prepared data uses a different processing config; use a new experiment name")
         current = [(s.relative_path, s.size_bytes, s.mtime_ns) for s in sources]
         old = [(s["path"], s["size_bytes"], s["mtime_ns"]) for s in manifest["files"]]

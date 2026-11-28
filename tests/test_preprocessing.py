@@ -447,3 +447,63 @@ def test_finalize_refuses_scaler_not_fit_on_saved_training(interrupted_cache):
     with pytest.raises(ArtifactError, match="training-only fit: mean_"):
         finalize_saved(config, proof_path, scaler_path)
     assert not (processed / "dataset_manifest.json").exists()
+
+
+def relocate_fixture_outputs(config, tmp_path):
+    moved = tmp_path / "moved"
+    moved.mkdir()
+    processed = (tmp_path / "processed").rename(moved / "processed")
+    runs = (tmp_path / "runs").rename(moved / "runs")
+    return replace(config, data=replace(config.data, processed_dir=processed),
+                   experiment=replace(config.experiment, runs_dir=runs),
+                   web=replace(config.web, bundle_dir=runs / "fixture_federated" / "bundle"))
+
+
+def test_reuse_after_relocation_preserves_files_and_checks_settings_and_hashes(tmp_path, dataset):
+    from efids.data.finalize import finalize_saved
+    from efids.data.partition import run_partition
+    from efids.data.unseen import run_unseen_analysis
+
+    config = fixture_config(tmp_path, dataset[0])
+    original = preprocess(config)
+    run_partition(config)
+    run_unseen_analysis(config)
+    hashes = {p.relative_to(tmp_path): hashlib.sha256(p.read_bytes()).digest()
+              for folder in (config.data.processed_dir, config.experiment.runs_dir)
+              for p in folder.rglob("*") if p.is_file()}
+
+    moved = relocate_fixture_outputs(config, tmp_path)
+    reused = preprocess(moved)
+    assert reused.reused and reused.manifest == original.manifest
+    assert reused.processed_dir == moved.data.processed_dir / "fixture"
+    assert reused.run_dir == moved.experiment.runs_dir / "fixture_preprocess"
+    assert finalize_saved(moved, tmp_path / "recovery.json", tmp_path / "scaler.pkl").reused
+    assert Path(run_partition(moved)["output_dir"]) == moved.experiment.runs_dir / "fixture_partition"
+    assert Path(run_unseen_analysis(moved)["output_dir"]) == moved.experiment.runs_dir / "fixture_unseen_test"
+    moved_root = moved.data.processed_dir.parent
+    assert hashes == {p.relative_to(moved_root): hashlib.sha256(p.read_bytes()).digest()
+                      for p in moved_root.rglob("*") if p.is_file()}
+
+    changed = replace(moved, data=replace(moved.data, chunk_size=moved.data.chunk_size + 1))
+    with pytest.raises(ArtifactError, match="different processing config"):
+        preprocess(changed)
+    with (reused.processed_dir / "y.npy").open("r+b") as stream:
+        stream.seek(-1, 2)
+        last_byte = stream.read(1)[0]
+        stream.seek(-1, 2)
+        stream.write(bytes([last_byte ^ 1]))
+    with pytest.raises(ArtifactError, match="checksum mismatch"):
+        preprocess(moved)
+
+
+def test_finalize_relocated_interrupted_cache_checks_full_settings(interrupted_cache, tmp_path):
+    from efids.data.finalize import finalize_saved
+
+    config, _, proof_path, scaler_path, proof = interrupted_cache
+    moved = relocate_fixture_outputs(config, tmp_path)
+    changed = replace(moved, training=replace(moved.training, batch_size=moved.training.batch_size + 1))
+    with pytest.raises(ArtifactError, match="resolved config differs"):
+        finalize_saved(changed, proof_path, scaler_path)
+    result = finalize_saved(moved, proof_path, scaler_path)
+    assert result.manifest["status"] == "complete"
+    assert result.manifest["finalization"]["frozen_array_sha256"] == proof["prepared_artifact_sha256"]
