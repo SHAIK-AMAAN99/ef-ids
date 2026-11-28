@@ -21,6 +21,10 @@ BUNDLE_FILES = (*PREPROCESSING_FILES, "best_model.pt", "background_scaled.npy",
                 "verification.json", "shap_importance.json", "shap_importance.png")
 
 
+class InvalidFeatures(ValueError):
+    """The supplied raw record cannot be used as a model input."""
+
+
 def load_global_model(path, model_config, selection):
     checkpoint = torch.load(path, weights_only=True, map_location="cpu")
     if ("client_id" in checkpoint or checkpoint["round"] != selection["round"]
@@ -78,20 +82,23 @@ def load_bundle(directory):
 def _raw_row(features, names):
     if isinstance(features, Mapping):
         if set(features) != set(names):
-            raise ValueError("Expected exactly the named bundle features")
+            missing = [name for name in names if name not in features]
+            extra = len(features) - (len(names) - len(missing))
+            raise InvalidFeatures(f"Expected exactly the named bundle features. Missing {len(missing)} "
+                                  f"({', '.join(missing[:3]) or 'none'}), unexpected {extra}.")
         features = [features[name] for name in names]
     values = np.asarray(features, dtype=object)
     if values.shape != (len(names),):
-        raise ValueError(f"Expected one record with {len(names)} features")
+        raise InvalidFeatures(f"Expected one record with {len(names)} features")
     if any(isinstance(v, (bool, np.bool_)) or not isinstance(v, Real) for v in values):
-        raise ValueError("Feature values must be real numbers")
+        raise InvalidFeatures("Feature values must be real numbers")
     try:
         with np.errstate(over="ignore", invalid="ignore"):
             raw = values.astype(np.float32)
     except OverflowError as exc:
-        raise ValueError("Feature values must fit in float32") from exc
+        raise InvalidFeatures("Feature values must fit in float32") from exc
     if not np.isfinite(raw).all():
-        raise ValueError("Feature values must be finite in float32")
+        raise InvalidFeatures("Feature values must be finite in float32")
     return raw
 
 
@@ -101,7 +108,7 @@ def predict_and_explain(features, bundle: InferenceBundle):
     with np.errstate(over="ignore", invalid="ignore"):
         scaled = bundle.scaler.transform(raw[None, :])[0]
     if not np.isfinite(scaled).all():
-        raise ValueError("Scaling produced non-finite features")
+        raise InvalidFeatures("Scaling produced non-finite features")
     with bundle.lock, torch.inference_mode(False), torch.enable_grad():
         result = explain_prediction(bundle.model, bundle.background, scaled, bundle.settings)
     label = bundle.labels[result.class_id]

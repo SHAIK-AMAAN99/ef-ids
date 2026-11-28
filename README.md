@@ -443,6 +443,56 @@ contributions. `shap_importance.png` shows the top 10. This sample reflects
 the training class mix. It contains nine predicted classes, with zero Gafgyt
 TCP or UDP predictions, so the chart cannot characterize those two classes.
 
+## Local analyst dashboard (step 9)
+
+Start the Flask app in PowerShell from `D:\ef-ids`, then open
+`http://127.0.0.1:5000/`. Press Ctrl+C in that terminal to stop it.
+
+```powershell
+.\.venv\Scripts\python.exe -m flask --app efids.web:create_app --no-debug run --host 127.0.0.1 --port 5000
+```
+
+The app loads `web.bundle_dir` from the experiment config. The current path is
+`runs/nbaiot_dedup_raw32_federated/bundle`. Startup checks its manifest
+against `configs/inference_bundle.sha256`, verifies every payload, and matches
+the run, selected round and global checkpoint to the frozen evaluation manifest.
+The source run is `nbaiot_dedup_raw32_federated_full`, round 18.
+
+**Overview** displays the selected models' validation results from their
+checksummed training histories. **Full test** and **Filtered test** display
+the corresponding saved Step 7 reports for all seven models. The filtered
+cohort excludes test records with a scaled input also present in training or
+validation. Each client row represents its local checkpoint from the selected
+round evaluated on that same global cohort. The checkpoint selector updates
+accuracy, macro F1, support and class-wise scores together.
+
+**Record analysis** accepts a JSON object with one `features` field. Supply an
+array in bundle order or an object keyed by the exact feature names. The page
+lists the schema, can open a local JSON file, and provides a synthetic all-zero
+example. A successful request displays the predicted class, NORMAL/ATTACK status,
+softmax confidence and the ten highest-magnitude signed SHAP values. Expand
+the reconstruction to inspect the base, target logit and absolute error.
+
+With the server running, try the endpoints in a second PowerShell window.
+
+```powershell
+$base = 'http://127.0.0.1:5000'
+Invoke-RestMethod "$base/api/health"
+$metrics = Invoke-RestMethod "$base/api/metrics"
+$metrics.cohorts.validation.federated_global | Select-Object accuracy, macro_f1, rows
+$metrics.cohorts.full_test.federated_global | Select-Object accuracy, macro_f1, rows
+$metrics.cohorts.filtered_test.federated_global | Select-Object accuracy, macro_f1, rows
+$body = @{ features = (@(0) * 115) } | ConvertTo-Json -Compress
+Invoke-RestMethod "$base/api/predict" -Method Post -ContentType application/json -Body $body
+```
+
+An invalid request such as `{"features":[1,2]}` returns HTTP 400 with validation
+details. An unavailable bundle gives HTTP 503 on health and prediction. Saved
+metrics can be read independently. Unexpected prediction errors give HTTP 500
+with a generic JSON message and a server-side traceback. Prediction requests
+are stateless, their responses disable caching, and input records are never
+written by the app.
+
 ## Planned experiment and run order
 
 Defaults remain seed 42, stratified 80:10:10, five clients, alpha 0.5, MLP

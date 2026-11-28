@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#122c35">
+  <title>EF-IDS · Analyst console</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='console.css') }}">
+  <script defer src="{{ url_for('static', filename='console.js') }}"></script>
+</head>
+<body>
+  <header class="mast">
+    <div class="mast-inner">
+      <a href="#overview" class="brand" aria-label="EF-IDS overview">
+        <span class="signal" aria-hidden="true"><i></i><i></i><i></i><i></i></span> EF-IDS
+      </a>
+      <span class="product">Analyst console</span>
+      <nav aria-label="Workspace">
+        <a href="#overview" id="nav-overview" aria-current="page">Overview</a>
+        <a href="#analysis" id="nav-analysis">Record analysis</a>
+      </nav>
+      <span id="health" class="health" role="status">Checking model</span>
+    </div>
+  </header>
+  <main>
+    <noscript>Enable JavaScript to view saved results and submit a record.</noscript>
+    <section id="overview" aria-labelledby="overview-title">
+      <div class="page-head">
+        <div><h1 id="overview-title">Performance overview</h1>
+          <p>Saved checkpoint results for the N-BaIoT intrusion detection experiment.</p></div>
+        <a href="#analysis" class="action">Analyze a record <span aria-hidden="true">↗</span></a>
+      </div>
+      <div id="metrics-message" class="notice" role="status">Loading saved results…</div>
+      <div id="metrics-content" hidden>
+        <div class="toolbar">
+          <div class="switch" role="group" aria-label="Evaluation cohort">
+            <button type="button" data-cohort="validation">Validation</button>
+            <button type="button" data-cohort="full_test">Full test</button>
+            <button type="button" data-cohort="filtered_test">Filtered test</button>
+          </div>
+          <label class="select-label" for="model">Checkpoint <select id="model"></select></label>
+        </div>
+        <p class="context" id="cohort-note"></p>
+        <div class="stats" aria-live="polite">
+          <article><h2>Accuracy</h2><strong id="accuracy"></strong></article>
+          <article><h2>Macro F1</h2><strong id="macro"></strong></article>
+          <article><h2>Evaluated records</h2><strong id="rows"></strong></article>
+        </div>
+        <div class="grid overview-grid">
+          <section class="panel">
+            <div class="panel-head"><h2>Class performance</h2><p id="class-caption"></p></div>
+            <div class="scroll"><table class="class-table"><thead><tr>
+              <th scope="col">Class</th><th scope="col">F1</th><th scope="col">Precision</th>
+              <th scope="col">Recall</th><th scope="col">Support</th>
+            </tr></thead><tbody id="classes"></tbody></table></div>
+          </section>
+          <section class="panel compare">
+            <div class="panel-head"><h2>Checkpoint comparison</h2><p id="compare-caption"></p></div>
+            <div class="scroll"><table><thead><tr>
+              <th scope="col">Model</th><th scope="col">Accuracy</th><th scope="col">Macro F1</th>
+            </tr></thead><tbody id="comparison"></tbody></table></div>
+            <p class="panel-note" id="comparison-note"></p>
+          </section>
+        </div>
+      </div>
+    </section>
+    <section id="analysis" aria-labelledby="analysis-title" hidden>
+      <div class="page-head"><div><h1 id="analysis-title">Record analysis</h1>
+        <p>Classify one raw traffic record and inspect the features driving its predicted class.</p></div>
+        <span class="model-id" id="model-id"></span></div>
+      <div class="grid analysis-grid">
+        <section class="panel editor">
+          <div class="panel-head"><h2>Input record</h2><p id="input-hint">Use an ordered feature array or a named feature object.</p></div>
+          <form id="prediction-form">
+            <label for="record">Request JSON</label>
+            <textarea id="record" spellcheck="false" aria-describedby="input-hint"
+              placeholder='{"features": [...]}'></textarea>
+            <div class="file-actions"><button type="button" class="secondary" id="example">Use synthetic zeros</button>
+              <button type="button" class="secondary" id="open-file">Open JSON file</button>
+              <input id="file" type="file" accept=".json,application/json" hidden></div>
+            <details><summary>Feature order</summary><ol id="schema"></ol></details>
+            <button type="submit" class="action" id="submit">Analyze record <span aria-hidden="true">→</span></button>
+            <p id="form-message" class="feedback" role="status"></p>
+          </form>
+        </section>
+        <section class="panel explanation" aria-labelledby="result-title">
+          <div class="panel-head"><h2 id="result-title">Prediction &amp; explanation</h2>
+            <p>Signed SHAP contributions to the predicted-class logit.</p></div>
+          <div id="empty-result" class="empty">Analyze a record to see its classification and feature contributions.</div>
+          <div id="result" hidden>
+            <div class="prediction"><span id="verdict"></span><h3 id="prediction-class"></h3>
+              <p id="confidence"></p></div>
+            <div class="shap-heading"><h3 id="shap-title"></h3><span>Logit units</span></div>
+            <div id="shap-bars"></div>
+            <div class="legend"><span class="negative">Lowers logit</span><span class="positive">Raises logit</span></div>
+            <details><summary>Reconstruction across all features</summary><dl id="reconstruction"></dl></details>
+          </div>
+        </section>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
