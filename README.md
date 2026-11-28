@@ -85,10 +85,11 @@ using `partial_fit` on **only the new deduplicated training rows**. Compaction,
 fitting and scaling use bounded sequential reads with float32 storage.
 Independently audit both **raw and scaled float32 inputs**, ignoring labels,
 for train/validation, train/test and validation/test. Scaling may round distinct
-raw vectors to identical inputs. Any overlap writes `split_overlap.json` and
-raises `GlobalSplitError`; rows/splits are never silently changed to hide it.
-Successful preprocessing requires zero overlapping vectors for every split
-pair in both representations.
+raw vectors to identical inputs. **Raw cross-split overlap still raises
+`GlobalSplitError`**. Scaled overlap is recorded as `ScaledCrossSplitOverlap`
+in the manifest and log; it does not fail preprocessing. Every original row
+and frozen split is retained. This is the user-approved departure from the
+earlier requirement of fully disjoint model inputs.
 
 Fixed label order:
 
@@ -111,7 +112,9 @@ frozen indices/membership, source file IDs, one-based logical source row
 numbers, retained original accepted-row indices, scaler, fixed-order label
 encoder and label map. The manifest records source/artifact SHA-256 hashes,
 per-file input/rejected/retained/removed counts, per-class/split counts,
-conflicting groups, equality audits, runtime and process peak memory.
+conflicting groups, equality audits, scaled-overlap warnings, runtime and
+process peak memory. Four additional derived index arrays record test rows
+matching training, matching validation, matching either, and matching neither.
 `cleaning_accepted_rows` counts valid source rows; `accepted_rows` counts retained
 rows after deduplication. Removed duplicates are not rejected invalid records.
 
@@ -121,20 +124,60 @@ and source size/modification metadata before reuse. Changed processing settings
 or incomplete output fail instead of overwriting.
 
 Old `nbaiot_default` data, splits, scaler, partitions and diagnostics remain
-intact. The new experiment replaces the keep-all-rows policy. With verified
-disjoint new inputs, a separate unseen-subset report is unnecessary.
-`efids.data.unseen` remains available for historical analysis. Exact input
-disjointness does not establish independent flows, devices or times.
+intact. The new experiment replaces the keep-all-rows policy while retaining
+the current raw-deduplicated split. `efids.data.unseen` remains available for
+historical training-only comparisons; the current evaluation protocol also
+excludes validation matches. Exact equality does not establish independent
+flows, devices or times.
 
 The first real `nbaiot_dedup_raw32` run retained 2,278,178 rows and found zero
 raw cross-split vectors, but **341 scaled float32 vectors (1,431 rows) still
-span splits**. It exited non-zero with `GlobalSplitError`; this experiment is
-incomplete and must not be used for training. Raw deduplication alone therefore
-does not satisfy model-input disjointness. The separate unseen-subset requirement
-cannot be retired until the scaled overlap is resolved. Diagnostic client
-assignments report configured partition counts, but are not a completed pipeline
-partition. Grouping additional vectors that become equal after scaling, then
-refitting and rechecking, requires the user's next decision.
+span splits**. It exited non-zero under the earlier policy. The current decision
+accepts those scaled collisions as a warning, without regrouping, removing or
+moving any row. The original failed-attempt logs are retained as history.
+
+### Full and filtered test evaluation (required in step 7)
+
+Use exact numeric equality of scaled float32 vectors, ignoring labels and
+treating signed zeros as equal. Matching training and matching validation are
+**inclusive, separate sets**; a test row may belong to both. All copies of a
+matching test vector are recorded. Test-only duplicates are retained.
+
+| Prepared index file | Meaning |
+|---|---|
+| `test_matches_training_indices.npy` | Test inputs appearing in global training |
+| `test_matches_validation_indices.npy` | Test inputs appearing in validation |
+| `test_matches_training_or_validation_indices.npy` | Union of those matches |
+| `test_excluding_training_or_validation_indices.npy` | Full test minus that union |
+
+These are row offsets into the prepared arrays, ordered as in the frozen
+`test_indices.npy`. They never modify the full test set. `test_input_overlap`
+in the dataset manifest records counts, per-class supports, intersection size
+and index-file names. **Step 7 must report metrics on the full test set and
+again on `test_excluding_training_or_validation_indices.npy`**, using the same
+two global subsets for centralized, federated-global and every client model.
+Report class supports for both views, including TCP and UDP. No test metrics
+have been produced yet.
+
+### Finalizing the saved interrupted experiment
+
+The explicit recovery command verifies the original config, all frozen-array
+hashes, source hashes, row provenance, split coverage and training-only scaler.
+It checks that the saved scaler reproduces every stored scaled input, reruns
+the equality audit, and adds metadata and derived indices. It never reloads
+CSVs for preprocessing, resplits, rescales stored data or falls back to a full
+rerun if verification fails:
+
+```powershell
+python -m efids.preprocess --config configs/experiment.yaml --finalize-saved --verification-report runs/nbaiot_dedup_raw32_verification/diagnostic_report.json --saved-scaler runs/nbaiot_dedup_raw32_verification/reconstructed_scaler.pkl
+python -m efids.data.partition --config configs/experiment.yaml --from-diagnostic runs/nbaiot_dedup_raw32_partition_diagnostic
+```
+
+The second command verifies and copies the saved diagnostic client indices
+into the normal partition run without resampling. Diagnostic files and old
+run outputs remain intact. Subsequent ordinary preprocessing/partition commands
+verify and reuse the finalized outputs. Finalization logs distinguish its
+measured runtime/memory from the original interrupted attempt.
 
 ### Cross-device repetition and scarce classes
 
@@ -189,7 +232,9 @@ and all clients. Centralized training uses the same union, scaler, model, seed
 and test set for 60 epochs (20 × 3). The report left dropout, centralized epochs,
 client minimums and SHAP bounds unspecified; these explicit defaults and the
 100-record training-only SHAP background document those choices.
-Deduplication/atomic groups are the user-approved preprocessing design change.
+Deduplication/atomic groups and the warning policy for scaled collisions are
+the user-approved preprocessing design changes. Full and filtered test metrics
+must accompany future results.
 
 Before any full step 5 training run, benchmark **one real-data epoch**, report
 peak memory and estimated centralized/federated time, and await explicit

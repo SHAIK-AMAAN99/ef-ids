@@ -22,7 +22,10 @@ import yaml
 from sklearn.preprocessing import LabelEncoder, StandardScaler
 
 from efids.config import Config
-from efids.data.deduplicate import Float32Index, audit_split_overlap, canonical_float32, deduplicate
+from efids.data.deduplicate import (
+    Float32Index, audit_split_overlap, audit_test_input_overlap, canonical_float32,
+    deduplicate, save_test_input_matches, scaled_overlap_warnings,
+)
 from efids.data.errors import (
     ArtifactError, CSVReadError, DatasetLayoutError, GlobalSplitError,
     MissingSourceFileError, ResourceError, SchemaError, UnknownLabelError,
@@ -378,7 +381,8 @@ def _processing_config(config):
     snapshot = config.to_dict()
     return {"data": snapshot["data"], "split": snapshot["split"],
             "seed": config.experiment.seed, "class_labels": list(CLASS_LABELS),
-            "deduplication": "raw_float32_vector_and_label_v1; atomic conflicting-label groups"}
+            "deduplication": "raw_float32_vector_and_label_v1; atomic conflicting-label groups",
+            "scaled_overlap_policy": "warning; preserve rows/splits; full and filtered test metrics"}
 
 
 def _compact_caches(paths, keep, n_features, chunk_size):
@@ -557,13 +561,19 @@ def preprocess(config: Config, logger: logging.Logger | None = None) -> Preproce
         _write_json(processed / "label_map.json", {"classes": [{"id": i, "label": label} for i, label in enumerate(CLASS_LABELS)]})
         for name in ("scaler.pkl", "label_encoder.pkl", "label_map.json"):
             shutil.copyfile(processed / name, run_dir / name)
-        overlap = {}
-        for kind in ("raw", "scaled"):
-            logger.info("Checking exact %s float32 equality across all three splits", kind)
-            overlap[kind] = audit_split_overlap(processed / f"X_{kind}.npy", tags, scratch, chunk_size, logger)
+        logger.info("Checking exact raw float32 equality across all three splits")
+        overlap = {"raw": audit_split_overlap(processed / "X_raw.npy", tags, scratch, chunk_size, logger)}
+        logger.info("Checking scaled float32 equality and recording test matches")
+        test_order = np.load(processed / "test_indices.npy", allow_pickle=False)
+        overlap["scaled"], matches = audit_test_input_overlap(processed / "X_scaled.npy", tags, test_order, scratch, chunk_size, logger)
+        test_input_overlap = save_test_input_matches(processed, matches, labels, CLASS_LABELS)
         _write_json(run_dir / "split_overlap.json", overlap)
+        _write_json(run_dir / "test_input_overlap.json", test_input_overlap)
         logger.info("Cross-split float32 vectors: raw=%s scaled=%s", overlap["raw"]["cross_split_vectors"], overlap["scaled"]["cross_split_vectors"])
-        disjoint = all(report["disjoint"] for report in overlap.values())
+        raw_disjoint = overlap["raw"]["disjoint"]
+        warnings = scaled_overlap_warnings(overlap["scaled"])
+        for warning in warnings:
+            logger.warning("%s: %s vectors / %s rows; frozen rows/splits retained", warning["code"], warning["cross_split_vectors"], warning["cross_split_rows"])
         labels._mmap.close()
         tags._mmap.close()
         scratch.rmdir()
@@ -571,7 +581,7 @@ def preprocess(config: Config, logger: logging.Logger | None = None) -> Preproce
                      for path in sorted(processed.iterdir()) if path.is_file()}
         monitor.stop()
         manifest = {
-            "format_version": 2, "status": "complete" if disjoint else "failed_split_overlap", "raw_dir": str(config.data.raw_dir),
+            "format_version": 3, "status": "complete" if raw_disjoint else "failed_raw_overlap", "raw_dir": str(config.data.raw_dir),
             "processed_dir": str(processed), "run_dir": str(run_dir),
             "processing_config": _processing_config(config), "source_file_count": len(sources),
             "feature_count": len(columns), "feature_columns": columns, "class_labels": list(CLASS_LABELS),
@@ -585,6 +595,8 @@ def preprocess(config: Config, logger: logging.Logger | None = None) -> Preproce
             "cleaning": {"imputation": "none; incomplete records rejected", "reason_priority": list(REJECTION_REASONS), "duplicates_removed": True},
             "duplicates": duplicates,
             "split_overlap": overlap,
+            "warnings": warnings, "test_input_overlap": test_input_overlap,
+            "evaluation_protocol": test_input_overlap["evaluation_protocol"],
             "scaler_fit": {"method": "StandardScaler.partial_fit", "split": "train", "rows": int(scaler.n_samples_seen_), "input_dtype": "float32"},
             "resources": {"ram_total_bytes": memory.total, "ram_available_bytes_at_start": memory.available,
                           "estimated_peak_bytes": ESTIMATED_PEAK_BYTES, "effective_chunk_rows": chunk_size,
@@ -595,8 +607,8 @@ def preprocess(config: Config, logger: logging.Logger | None = None) -> Preproce
         _write_json(processed / "dataset_manifest.json", manifest)
         _write_json(run_dir / "dataset_manifest.json", manifest)
         _write_json(run_dir / "preprocess_summary.json", {key: manifest[key] for key in ("accepted_rows", "rejected_rows", "split", "duplicates", "resources")})
-        if not disjoint:
-            raise GlobalSplitError("Raw or scaled float32 inputs overlap across splits; see split_overlap.json. No rows or splits were silently changed")
+        if not raw_disjoint:
+            raise GlobalSplitError("Raw float32 inputs overlap across splits; see split_overlap.json. Frozen rows/splits were not changed")
         return PreprocessResult(processed, run_dir, manifest)
     except Exception as exc:
         if monitor.thread.is_alive():

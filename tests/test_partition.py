@@ -160,3 +160,55 @@ def test_command_artifacts_preserve_frozen_data_and_cache_is_verified(tmp_path, 
         stream.write(b"x")
     with pytest.raises(ArtifactError, match="checksum mismatch"):
         run_partition(config)
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_finalize_saved_diagnostic_clients_without_resampling(tmp_path, monkeypatch, corrupt):
+    config = load_config()
+    config = replace(config,
+                     experiment=replace(config.experiment, name="fixture", runs_dir=tmp_path / "runs"),
+                     data=replace(config.data, processed_dir=tmp_path / "data"),
+                     partition=replace(config.partition, num_clients=3, min_records=20))
+    processed = config.data.processed_dir / config.experiment.name
+    processed.mkdir(parents=True)
+    labels = np.tile(np.arange(11, dtype=np.uint8), 100)
+    tags = np.zeros(len(labels), dtype=np.uint8)
+    tags[880:990] = 1
+    tags[990:] = 2
+    train = np.arange(880, dtype=np.int64)
+    arrays = {"y.npy": labels, "train_indices.npy": train, "validation_indices.npy": np.arange(880, 990),
+              "test_indices.npy": np.arange(990, 1100), "split_membership.npy": tags}
+    for name, values in arrays.items():
+        np.save(processed / name, values)
+    artifacts = {name: {"sha256": hashlib.sha256((processed / name).read_bytes()).hexdigest(),
+                        "size_bytes": (processed / name).stat().st_size} for name in arrays}
+    manifest = {"status": "complete", "processing_config": {"seed": config.experiment.seed},
+                "class_labels": list(CLASS_LABELS), "artifacts": artifacts}
+    (processed / "dataset_manifest.json").write_text(json.dumps(manifest))
+    partition = dirichlet_partition(train, labels, config.partition, config.experiment.seed)
+    diagnostic = tmp_path / "diagnostic"
+    diagnostic.mkdir()
+    clients = []
+    for client_id, indices in enumerate(partition.client_indices):
+        name = f"client_{client_id}_indices.npy"
+        np.save(diagnostic / name, indices)
+        clients.append({"client_id": client_id, "records": len(indices), "index_file": name,
+                        "sha256": hashlib.sha256((diagnostic / name).read_bytes()).hexdigest(),
+                        "per_class_counts": dict(zip(CLASS_LABELS, map(int, partition.class_counts[client_id])))})
+    report = {"clients": clients, "settings": {**config.to_dict()["partition"], "seed": config.experiment.seed},
+              "prepared_artifact_sha256": {name: value["sha256"] for name, value in artifacts.items()},
+              "attempts": partition.attempts, "retries": partition.retries}
+    (diagnostic / "partition_diagnostic.json").write_text(json.dumps(report))
+    before = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in processed.iterdir()}
+    monkeypatch.setattr("efids.data.partition.dirichlet_partition", lambda *args: pytest.fail("Saved clients must not be resampled"))
+    if corrupt:
+        with (diagnostic / clients[0]["index_file"]).open("ab") as stream:
+            stream.write(b"changed")
+        with pytest.raises(ArtifactError, match="checksum mismatch"):
+            run_partition(config, from_diagnostic=diagnostic)
+    else:
+        finalized = run_partition(config, from_diagnostic=diagnostic)
+        assert finalized["finalized_from_diagnostic"]["client_indices_reused"]
+        for client in finalized["clients"]:
+            assert client["sha256"] == clients[client["client_id"]]["sha256"]
+    assert before == {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in processed.iterdir()}

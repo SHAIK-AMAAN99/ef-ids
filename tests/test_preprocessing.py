@@ -326,7 +326,7 @@ def test_end_to_end_dedup_conflicts_scaler_provenance_and_clients(tmp_path, data
     assert source_hashes == {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
 
 
-def test_scaled_overlap_preserves_failure_artifacts_and_blocks_partition(tmp_path, dataset, monkeypatch):
+def test_raw_overlap_preserves_failure_artifacts_and_blocks_partition(tmp_path, dataset, monkeypatch):
     from efids.data.partition import run_partition
     from efids.data.deduplicate import audit_split_overlap
 
@@ -334,21 +334,116 @@ def test_scaled_overlap_preserves_failure_artifacts_and_blocks_partition(tmp_pat
     config = fixture_config(tmp_path, raw)
     def audit(path, *args):
         report = audit_split_overlap(path, *args)
-        if path.name == "X_scaled.npy":
+        if path.name == "X_raw.npy":
             report.update(disjoint=False, cross_split_vectors=1, cross_split_rows=2)
         return report
     monkeypatch.setattr("efids.data.preprocess.audit_split_overlap", audit)
-    with pytest.raises(GlobalSplitError, match="inputs overlap across splits"):
+    with pytest.raises(GlobalSplitError, match="Raw float32 inputs overlap across splits"):
         preprocess(config)
     processed = config.data.processed_dir / config.experiment.name
     run = config.experiment.runs_dir / f"{config.experiment.name}_preprocess"
     manifest = json.loads((processed / "dataset_manifest.json").read_text())
-    assert manifest["status"] == "failed_split_overlap"
-    assert manifest["split_overlap"]["raw"]["disjoint"]
-    assert manifest["split_overlap"]["scaled"]["cross_split_vectors"] == 1
+    assert manifest["status"] == "failed_raw_overlap"
+    assert not manifest["split_overlap"]["raw"]["disjoint"]
+    assert manifest["split_overlap"]["raw"]["cross_split_vectors"] == 1
     assert (processed / "scaler.pkl").exists()
     failure = json.loads((run / "failure.json").read_text())
     assert failure["peak_memory_bytes"] > 0
     assert failure["runtime_seconds"] > 0
     with pytest.raises(ArtifactError, match="not complete"):
         run_partition(config)
+
+
+def test_scaled_overlap_warning_allows_complete_preprocessing_and_partition(tmp_path, dataset, monkeypatch):
+    from efids.data.partition import run_partition
+    from efids.data.deduplicate import audit_test_input_overlap
+
+    raw, _, _ = dataset
+    config = fixture_config(tmp_path, raw)
+    config = replace(config, partition=replace(config.partition, min_records=20))
+    def audit(*args):
+        report, matches = audit_test_input_overlap(*args)
+        report.update(disjoint=False, cross_split_vectors=1, cross_split_rows=2)
+        return report, matches
+    monkeypatch.setattr("efids.data.preprocess.audit_test_input_overlap", audit)
+    result = preprocess(config)
+    manifest = verify_prepared(result.processed_dir)
+    assert manifest["status"] == "complete"
+    assert manifest["warnings"][0]["code"] == "ScaledCrossSplitOverlap"
+    assert manifest["warnings"][0]["cross_split_vectors"] == 1
+    assert manifest["evaluation_protocol"]["required_test_metrics"] == ["full_test", "test_excluding_training_or_validation"]
+    assert manifest["split_overlap"]["raw"]["disjoint"]
+    assert run_partition(config)["status"] == "complete"
+
+
+@pytest.fixture
+def interrupted_cache(tmp_path, dataset):
+    from shutil import copyfile
+    from efids.data.finalize import FROZEN_ARRAYS
+
+    raw, _, _ = dataset
+    config = fixture_config(tmp_path, raw)
+    result = preprocess(config)
+    manifest = result.manifest
+    proof = {"prepared_artifact_sha256": {name: manifest["artifacts"][name]["sha256"] for name in FROZEN_ARRAYS},
+             "files": manifest["files"], "per_split_class_counts": manifest["split"]["per_class_counts"],
+             "retained_rows": manifest["accepted_rows"], "split_overlap": manifest["split_overlap"],
+             "conflict_groups": manifest["duplicates"]["conflict_groups"]}
+    proof_path = tmp_path / "recovery.json"
+    proof_path.write_text(json.dumps(proof))
+    scaler_path = tmp_path / "saved_scaler.pkl"
+    copyfile(result.processed_dir / "scaler.pkl", scaler_path)
+    for path in result.processed_dir.iterdir():
+        if path.is_file() and path.name not in FROZEN_ARRAYS:
+            path.unlink()
+    return config, result.processed_dir, proof_path, scaler_path, proof
+
+
+def test_finalize_verifies_and_preserves_all_saved_arrays(interrupted_cache):
+    from efids.data.finalize import finalize_saved
+
+    config, processed, proof_path, scaler_path, proof = interrupted_cache
+    result = finalize_saved(config, proof_path, scaler_path)
+    manifest = verify_prepared(processed)
+    assert manifest["status"] == "complete"
+    assert manifest["finalization"]["arrays_and_splits_unchanged"]
+    assert manifest["scaler_fit"]["verified_saved_outputs"]
+    assert result.manifest == manifest
+    for name, digest in proof["prepared_artifact_sha256"].items():
+        assert hashlib.sha256((processed / name).read_bytes()).hexdigest() == digest
+    assert preprocess(config).reused
+    assert finalize_saved(config, proof_path, scaler_path).reused
+
+
+def test_finalize_refuses_changed_array_before_reading_sources(interrupted_cache, monkeypatch):
+    from efids.data.finalize import finalize_saved
+
+    config, processed, proof_path, scaler_path, _ = interrupted_cache
+    with (processed / "train_indices.npy").open("ab") as stream:
+        stream.write(b"changed")
+    monkeypatch.setattr("efids.data.finalize.inspect_sources", lambda *args: pytest.fail("Must reject changed arrays first"))
+    with pytest.raises(ArtifactError, match="checksum differs"):
+        finalize_saved(config, proof_path, scaler_path)
+    assert not (processed / "dataset_manifest.json").exists()
+
+
+def test_finalize_refuses_changed_config(interrupted_cache):
+    from efids.data.finalize import finalize_saved
+
+    config, processed, proof_path, scaler_path, _ = interrupted_cache
+    config = replace(config, experiment=replace(config.experiment, seed=43))
+    with pytest.raises(ArtifactError, match="resolved config differs"):
+        finalize_saved(config, proof_path, scaler_path)
+    assert not (processed / "dataset_manifest.json").exists()
+
+
+def test_finalize_refuses_scaler_not_fit_on_saved_training(interrupted_cache):
+    from efids.data.finalize import finalize_saved
+
+    config, processed, proof_path, scaler_path, _ = interrupted_cache
+    scaler = joblib.load(scaler_path)
+    scaler.mean_[0] += 1
+    joblib.dump(scaler, scaler_path)
+    with pytest.raises(ArtifactError, match="training-only fit: mean_"):
+        finalize_saved(config, proof_path, scaler_path)
+    assert not (processed / "dataset_manifest.json").exists()

@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from efids.config import load_config
-from efids.data.deduplicate import Float32Index, audit_split_overlap, canonical_float32, deduplicate
+from efids.data.deduplicate import Float32Index, audit_split_overlap, audit_test_input_overlap, canonical_float32, deduplicate, save_test_input_matches
 from efids.data.errors import ArtifactError, GlobalSplitError
 from efids.data.preprocess import freeze_grouped_split
 
@@ -117,3 +117,43 @@ def test_model_and_training_defaults_are_unchanged():
     assert config.training.batch_size == 256
     assert config.centralized.epochs == 60
     assert (config.federated.rounds, config.federated.local_epochs) == (20, 3)
+
+
+@pytest.mark.parametrize("collision", [False, True])
+def test_test_matches_ignore_labels_include_validation_and_keep_frozen_order(tmp_path, collision):
+    import hashlib
+    from efids.data.preprocess import CLASS_LABELS
+
+    values = np.array([[1, 0], [1, -0.0], [1, 0], [1, -0.0], [3, 4], [3, 4], [5, 6], [7, 8], [7, 8]], dtype=np.float32)
+    labels = np.array([0, 1, 2, 2, 4, 5, 5, 6, 6], dtype=np.uint8)
+    tags = np.array([0, 1, 2, 2, 1, 2, 2, 2, 2], dtype=np.uint8)
+    test = np.array([8, 3, 5, 2, 6, 7], dtype=np.int64)
+    path = tmp_path / "X.npy"
+    np.save(path, values)
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+    report, matches = audit_test_input_overlap(path, tags, test, tmp_path, 2,
+                            digest_function=(lambda b: bytes(16)) if collision else None)
+    assert not report["disjoint"]
+    np.testing.assert_array_equal(matches["matching_training"], [3, 2])
+    np.testing.assert_array_equal(matches["matching_validation"], [3, 5, 2])
+    np.testing.assert_array_equal(matches["matching_both"], [3, 2])
+    np.testing.assert_array_equal(matches["matching_training_or_validation"], [3, 5, 2])
+    np.testing.assert_array_equal(matches["excluding_training_or_validation"], [8, 6, 7])
+    output = tmp_path / "derived"
+    output.mkdir()
+    summary = save_test_input_matches(output, matches, labels, CLASS_LABELS)
+    assert summary["counts"]["matching_validation"] == 3
+    assert summary["per_class_counts"]["matching_training"]["Gafgyt: Junk"] == 2
+    assert summary["per_class_counts"]["matching_validation"]["Gafgyt: UDP"] == 1
+    for name, filename in summary["index_files"].items():
+        np.testing.assert_array_equal(np.load(output / filename), matches[name])
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before
+    np.testing.assert_array_equal(test, [8, 3, 5, 2, 6, 7])
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["X.npy", "derived"]
+
+
+@pytest.mark.parametrize("bad", [np.array([1]), np.array([2, 2]), np.array([99]), np.array([2.0])])
+def test_matching_indices_require_exact_frozen_test_membership(tmp_path, bad):
+    np.save(tmp_path / "X.npy", np.arange(6, dtype=np.float32).reshape(3, 2))
+    with pytest.raises(ArtifactError, match="Test ind|Test index"):
+        audit_test_input_overlap(tmp_path / "X.npy", np.array([0, 1, 2], dtype=np.uint8), bad, tmp_path, 2)

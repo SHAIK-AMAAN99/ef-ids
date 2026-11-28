@@ -135,7 +135,40 @@ def dirichlet_partition(train_indices: np.ndarray, labels: np.ndarray,
     raise PartitionError(f"Unable to meet client minimums after {settings.max_retries + 1} attempts ({settings.max_retries} retries): min_records={settings.min_records}, min_classes={settings.min_classes}, last_sizes={last_sizes}, last_label_variety={last_variety}, alpha={settings.alpha}, seed={seed}")
 
 
-def run_partition(config: Config, logger=None) -> dict:
+def _load_diagnostic_partition(directory, train, labels, settings, dependencies):
+    path = Path(directory).resolve() / "partition_diagnostic.json"
+    report = json.loads(path.read_text(encoding="utf-8"))
+    if report["settings"] != settings:
+        raise ArtifactError("Diagnostic client settings differ from configured partition")
+    if any(report["prepared_artifact_sha256"].get(name) != digest for name, digest in dependencies.items()):
+        raise ArtifactError("Diagnostic clients refer to different frozen arrays")
+    if len(report["clients"]) != settings["num_clients"]:
+        raise ArtifactError("Diagnostic client count differs")
+    clients = []
+    for client_id, client in enumerate(report["clients"]):
+        name = f"client_{client_id}_indices.npy"
+        if client["client_id"] != client_id or client["index_file"] != name:
+            raise ArtifactError("Diagnostic client identity or filename differs")
+        index_path = path.parent / name
+        if _sha256(index_path) != client["sha256"]:
+            raise ArtifactError(f"Diagnostic client checksum mismatch: {index_path}")
+        clients.append(np.load(index_path, allow_pickle=False))
+    counts = validate_client_partition(clients, train, labels)
+    for client_id, client in enumerate(report["clients"]):
+        if len(clients[client_id]) != client["records"] or list(client["per_class_counts"].values()) != counts[client_id].tolist():
+            raise ArtifactError("Diagnostic client counts differ from saved indices")
+    if (counts.sum(axis=1) < settings["min_records"]).any() or ((counts > 0).sum(axis=1) < settings["min_classes"]).any():
+        raise ArtifactError("Diagnostic clients fail configured minimums")
+    retries = report["retries"]
+    if type(retries) is not int or not 0 <= retries <= settings["max_retries"] or report["attempts"] != retries + 1:
+        raise ArtifactError("Diagnostic retry accounting is invalid")
+    for indices in clients:
+        indices.setflags(write=False)
+    counts.setflags(write=False)
+    return ClientPartition(tuple(clients), counts, retries), {"path": str(path), "sha256": _sha256(path), "client_indices_reused": True}
+
+
+def run_partition(config: Config, logger=None, *, from_diagnostic=None) -> dict:
     started = time.perf_counter()
     logger = logger or logging.getLogger("efids.partition")
     processed = config.data.processed_dir / config.experiment.name
@@ -180,7 +213,11 @@ def run_partition(config: Config, logger=None) -> dict:
             handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
             logger.addHandler(handler)
             (output / "resolved_config.yaml").write_text(yaml.safe_dump(config.to_dict(), sort_keys=False), encoding="utf-8")
-            result = dirichlet_partition(train, labels, config.partition, config.experiment.seed)
+            provenance = None
+            if from_diagnostic is None:
+                result = dirichlet_partition(train, labels, config.partition, config.experiment.seed)
+            else:
+                result, provenance = _load_diagnostic_partition(from_diagnostic, train, labels, partition_settings, dependencies)
             clients = []
             for client_id, indices in enumerate(result.client_indices):
                 name = f"client_{client_id}_indices.npy"
@@ -204,6 +241,8 @@ def run_partition(config: Config, logger=None) -> dict:
                       "invariants": {"disjoint": True, "union_equals_frozen_training": True, "held_out_rows_assigned": False, "saved_data_unchanged": True},
                       "resources": {"runtime_seconds": time.perf_counter() - started, "peak_memory_bytes": monitor.peak_bytes,
                                     "ram_total_bytes": psutil.virtual_memory().total}, "output_dir": str(output)}
+            if provenance is not None:
+                report["finalized_from_diagnostic"] = provenance
             _write_json(report_path, report)
             _write_json(output / "dataset_manifest.json", dataset)
             logger.info("Partition completed: clients=%s records=%s retries=%s peak_memory=%s bytes", len(clients), len(train), result.retries, monitor.peak_bytes)
@@ -226,10 +265,11 @@ def run_partition(config: Config, logger=None) -> dict:
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Partition only the frozen training indices into Dirichlet clients")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
+    parser.add_argument("--from-diagnostic", help="Verify and reuse saved diagnostic client indices without resampling")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
-        report = run_partition(load_config(args.config))
+        report = run_partition(load_config(args.config), from_diagnostic=args.from_diagnostic)
     except (ConfigError, PreprocessingError, OSError, ValueError, KeyError):
         logging.exception("Client partitioning failed")
         return 1
