@@ -1,4 +1,4 @@
-"""Render Step 7 tables and figures from saved evaluation reports."""
+"""Render classification reports and training-sample SHAP importance."""
 
 import argparse
 import csv
@@ -25,6 +25,20 @@ def display(name):
 def save_figure(fig, path):
     fig.savefig(path, dpi=130, facecolor="white")
     fig.clear()
+
+
+def shap_importance(report, top_k, path):
+    ranked = report["features"][:top_k][::-1]
+    fig = Figure(figsize=(8, 2.3 + 0.34 * len(ranked)), layout="constrained")
+    ax = fig.subplots()
+    ax.barh([item["feature"] for item in ranked],
+            [item["mean_abs_shap"] for item in ranked], color=COLORS[0])
+    ax.set(xlabel="Mean absolute SHAP value (logit units)",
+           title=f"Predicted-class importance · federated round {report['round']}\n"
+                 f"{report['rows']} training predictions")
+    ax.grid(axis="x", alpha=.18)
+    ax.set_axisbelow(True)
+    save_figure(fig, path)
 
 
 def comparison_bars(models, title, path):

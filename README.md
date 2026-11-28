@@ -362,6 +362,87 @@ one-round target. The summary identifies the round where the last invocation
 started. Its wall time and process-tree peak cover that invocation, while
 `sum_logged_round_seconds` covers all validated rounds in the history.
 
+## SHAP explanations and inference bundle (step 8)
+
+Build from the validation-selected global checkpoint at federated round 18.
+The builder checks its bytes against `configs/evaluation_manifest.json`,
+verifies the matching run config and manifests, and copies the trained weights,
+fitted scaler and label artifacts. It checks the prepared array hashes in
+chunks and gathers only the sampled training features.
+
+```powershell
+.\.venv\Scripts\python.exe -m efids.build_bundle --run-dir runs\nbaiot_dedup_raw32_federated_full
+```
+
+The bundle lives in `runs/nbaiot_dedup_raw32_federated/bundle`, as configured
+by `web.bundle_dir`. A build requires a fresh destination. To reproduce it
+alongside the existing bundle, append `--output-dir runs/step8_reproduction/bundle`.
+The builder publishes the directory after checking every file and reloading a
+raw training prediction. The manifest lists a SHA-256 for each payload, and
+`manifest.sha256` contains the digest of the manifest. To verify a transferred
+bundle, compare that digest with the one printed by the original build.
+Trial timings can vary between builds and are included in those checksums.
+
+### Input and output
+
+Load the bundle once and supply a single raw N-BaIoT record. A sequence uses
+the 115-feature order in `bundle.features`. A mapping uses the exact feature
+names in any order. Inference validates finite float32 values, applies the
+bundled scaler once, and runs the model in evaluation mode. The EF-IDS package
+and its pinned dependencies can use a copied bundle with the training
+directories offline.
+
+```python
+from efids.inference import load_bundle, predict_and_explain
+
+bundle = load_bundle("runs/nbaiot_dedup_raw32_federated/bundle")
+# raw_record is one ordered sequence or a mapping from feature name to value.
+result = predict_and_explain(raw_record, bundle)
+print(result["predicted_class"], result["status"], result["confidence"])
+print(result["base_value"], result["logit"], result["top_features"])
+```
+
+Confidence is the predicted class's softmax probability. SHAP explains its
+**pre-softmax logit**, holding the selected class fixed across reference rows.
+The base value is that class's mean logit over the background. Positive
+contributions raise the logit from that base and negative ones lower it.
+`contributions` contains all 115 signed values in descending order of absolute
+magnitude. `top_features` contains the first 10. Every prediction checks
+`abs(base + sum(all contributions) - logit) <= 0.001 + 0.001 * abs(logit)`
+and raises an error if reconstruction fails. Benign maps to `NORMAL` and
+each attack class maps to `ATTACK`.
+
+### Explainer comparison and importance
+
+NumPy's seeded generator (42) sampled 200 distinct positions without
+replacement from the 1,822,542 frozen training indices. The first 100 rows
+form the background and the next 100 supply the importance plot. Every
+sampled row has training membership, and transforming its raw values with
+the packaged scaler exactly reproduced the saved scaled features.
+All three SHAP 0.46.0 methods used the same background and the same first
+three importance rows, predicted as Mirai Scan, Gafgyt Combo and Mirai SYN.
+
+| Explainer | Bounded calculation per prediction | Probes within tolerance | Largest absolute logit error |
+|---|---|---:|---:|
+| DeepExplainer | DeepLIFT rules for the MLP, 100 reference rows | 3/3 | 0.00001495 |
+| GradientExplainer | 200 sampled reference rows and interpolation points | 0/3 | 137.598 |
+| KernelExplainer | Up to 256 sampled coalitions, 100 reference rows, unregularized fit | 3/3 | 1.14 × 10⁻¹³ |
+
+The bundle uses **DeepExplainer**. Its Linear and ReLU rules reconstruct the
+selected logit with a single backward pass over the reference pairs per
+record. KernelExplainer also reconstructed it, using sampled coalitions and
+a weighted regression whose solution enforces the sum. GradientExplainer's
+sampling error exceeded the tolerance at the tested budget. DeepExplainer
+passed on **100/100** importance rows, with a maximum absolute error of
+**0.00004318** logit units.
+
+`verification.json` records global row indices, settings for the trials,
+per-probe results and the 100 reconstruction checks. `shap_importance.json`
+ranks all 115 features by the mean of their absolute predicted-class
+contributions. `shap_importance.png` shows the top 10. This sample reflects
+the training class mix. It contains nine predicted classes, with zero Gafgyt
+TCP or UDP predictions, so the chart cannot characterize those two classes.
+
 ## Planned experiment and run order
 
 Defaults remain seed 42, stratified 80:10:10, five clients, alpha 0.5, MLP
@@ -395,10 +476,10 @@ the dashboard bundle from the chosen federated run.
 
 Use seed 42, `configs/experiment.yaml`, experiment `nbaiot_dedup_raw32`.
 Resolved configs, source hashes, manifests and frozen indices document
-preparation. Final `RESULTS.md` and `VERIFICATION.md` await actual
-training and held-out evaluation. Steps 5 and 6 use validation only. SHAP selection
-awaits a trained model and numerical reconstruction tests; explanations will
-use training-only backgrounds and keep contribution signs.
+preparation. Steps 5 and 6 select checkpoints on validation only. Step 7
+covers held-out evaluation, and Step 8 uses the frozen global checkpoint
+and training rows for SHAP. Final `RESULTS.md` and `VERIFICATION.md` are
+planned for Step 10.
 
 Simulated clients, dataset age, scarce TCP/UDP support, conflicting labels,
 changed class distributions and dependence beyond exact duplicates limit later
