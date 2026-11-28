@@ -41,6 +41,15 @@ class ScaledRows(Dataset):
             features._mmap.close()
             labels._mmap.close()
 
+    def batches(self, rows, config, rng=None):
+        size = config.training.batch_size
+        loader = DataLoader(self, sampler=row_groups(rows, size, rng), batch_size=None,
+                            num_workers=config.training.num_workers,
+                            generator=torch.Generator().manual_seed(config.experiment.seed))
+        for features, labels in loader:
+            for x, y in zip(features.split(size), labels.split(size)):
+                yield x.to(config.training.device), y.to(config.training.device)
+
 
 @dataclass
 class TrainingData:
@@ -48,8 +57,12 @@ class TrainingData:
     partition_dir: Path
     train: np.ndarray
     validation: np.ndarray
-    client_sizes: list[int]
+    clients: list[np.ndarray]
     manifest_hash: str
+
+    @property
+    def client_sizes(self):
+        return [len(rows) for rows in self.clients]
 
 
 def load_training_data(config: Config) -> TrainingData:
@@ -89,9 +102,9 @@ def load_training_data(config: Config) -> TrainingData:
     settings = {**config.to_dict()["partition"], "seed": config.experiment.seed}
     dependencies = {name: digests[name]["sha256"] for name in FROZEN_PARTITION_INPUTS}
     _, clients = read_partition(partition_dir, train, labels, settings, dependencies, manifest_hash)
-    union = np.concatenate(clients)
-    union.sort()
-    return TrainingData(directory, partition_dir, union, validation, [len(c) for c in clients], manifest_hash)
+    # read_partition proved that train is exactly the disjoint union of clients.
+    train.sort()
+    return TrainingData(directory, partition_dir, train, validation, clients, manifest_hash)
 
 
 def row_groups(rows, batch_size, rng=None):
@@ -109,12 +122,7 @@ def row_groups(rows, batch_size, rng=None):
 
 
 def batches(data, rows, config, rng=None):
-    size = config.training.batch_size
-    loader = DataLoader(ScaledRows(data.directory), sampler=row_groups(rows, size, rng), batch_size=None,
-                        num_workers=config.training.num_workers, generator=torch.Generator().manual_seed(config.experiment.seed))
-    for features, labels in loader:
-        for x, y in zip(features.split(size), labels.split(size)):
-            yield x.to(config.training.device), y.to(config.training.device)
+    return ScaledRows(data.directory).batches(rows, config, rng)
 
 
 def train_epoch(model, optimizer, criterion, batch_iter):

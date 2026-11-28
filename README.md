@@ -3,9 +3,8 @@
 Explainable Federated Intrusion Detection System for IoT Networks, a B.E.
 final-year project using N-BaIoT (Meidan et al., 2018).
 
-Implemented through **step 5**, including the model factory and centralized
-baseline. The one-epoch benchmark reports validation metrics. Full training,
-held-out evaluation, federated learning, SHAP and the dashboard are pending.
+The centralized baseline completed 60 epochs. Step 6 adds a Flower federated
+trainer and a one-round benchmark. Both trainers select on validation macro F1.
 
 ## Setup and configuration
 
@@ -278,6 +277,91 @@ short batch. Startup, checkpoint I/O, aggregation, communication and any extra
 client evaluation add time. The full and filtered test sets are reserved for
 the final evaluation described above.
 
+## Federated training (step 6)
+
+Run the one-round benchmark from the repository root.
+
+```powershell
+.\.venv\Scripts\python.exe -m efids.run_federated --config configs/experiment.yaml --benchmark
+```
+
+The ordinary command uses the configured 20 rounds. Both modes read the
+same verified partition, scaled features, fitted scaler and seed as the
+centralized baseline. Each round starts all five clients from the same global
+model. Each client starts a fresh Adam optimizer and trains three epochs on
+every one of its assigned rows. Seed 42 initializes the global MLP and
+determines the client/round streams for shuffling and dropout.
+
+On this Windows machine, Flower 1.13.1's Ray simulation engine requires
+the optional Ray 2.10.0 dependency. The approved **sequential in-process
+simulation** keeps one client model and optimizer active at a time on a
+7.78 GiB machine. It uses no Ray engine, network sockets or networked
+deployment. Flower's `Server` dispatches to `NumPyClient` adapters with one
+worker. A separate transport module round-trips fit and evaluation messages
+through Flower's protobuf serialization. Timings cover local serialization
+and exclude network latency and Ray scheduling.
+
+The server checks the base model version, client example counts, tensor
+counts, shapes, dtypes and finite values before invoking Flower's FedAvg.
+A failed or invalid fit aborts the round. FedAvg weights each update by
+the client's partition size. The clients then score the aggregated model on
+disjoint slices of the frozen validation indices. Together they visit every
+validation row once. The server sums the confusion matrices before computing
+the 11-class macro F1 and per-class scores. Both test sets stay reserved.
+
+Each new run creates a fresh directory under `runs/` with the resolved
+config, dataset and partition manifests, fitted scaler and label artifacts.
+`history.json` records client examples, local epochs, batch counts, losses,
+timings and global validation results after each completed round.
+`best_model.pt` and `metrics.json` retain the highest validation macro F1,
+with the earliest round winning ties. The metrics file lists the local
+client checkpoints from that round. `final_model.pt` contains the last
+completed global round.
+
+`summary.json` records runtime and the maximum sampled sum of resident bytes
+across the training process tree, including the Windows virtual-environment
+launcher. The nominal sampling interval is 50 ms. The benchmark estimate
+counts setup once and projects the timed Flower round, including validation
+and checkpoint writes, over the configured round count.
+
+### Starting and resuming from PowerShell
+
+Run the following in an ordinary Windows PowerShell window to launch the full
+configured run as an independent background process. The virtual environment
+is selected explicitly. Both output streams append to the same log, including
+on resume. The PowerShell window and Codex can close after launch.
+
+```powershell
+Start-Process -FilePath $env:ComSpec -WorkingDirectory 'D:\ef-ids' -WindowStyle Hidden -PassThru -ArgumentList '/d /c .venv\Scripts\python.exe -u -m efids.run_federated --config configs\experiment.yaml --run-dir runs\nbaiot_dedup_raw32_federated_full >> runs\nbaiot_dedup_raw32_federated_full.log 2>&1'
+```
+
+After an interruption, use the same directory and log.
+
+```powershell
+Start-Process -FilePath $env:ComSpec -WorkingDirectory 'D:\ef-ids' -WindowStyle Hidden -PassThru -ArgumentList '/d /c .venv\Scripts\python.exe -u -m efids.run_federated --config configs\experiment.yaml --resume runs\nbaiot_dedup_raw32_federated_full >> runs\nbaiot_dedup_raw32_federated_full.log 2>&1'
+```
+
+Read progress with `Get-Content 'D:\ef-ids\runs\nbaiot_dedup_raw32_federated_full.log' -Tail 30 -Wait`.
+The new-run command requires a fresh output directory. An operating-system
+lock permits one trainer at a time and releases automatically when it exits.
+
+The trainer atomically replaces `resume.pt` before the first fit and after
+every validated round. It contains the latest global model and round, the
+best global and associated local models, full history, and Python and PyTorch
+random states. Client shuffling and dropout derive their seeds from the
+experiment seed, absolute round and client ID. Each fit creates its own Adam
+optimizer. Resume repeats any unfinished round in full and reconstructs the
+public checkpoints and logs if an export was interrupted.
+
+Resume verifies the full resolved config, current prepared artifacts and client
+partition, the Git revision and a SHA-256 fingerprint of the working package's
+Python source (including uncommitted files), plus the Python, Flower, PyTorch
+and NumPy versions. An older benchmark without
+`resume.pt` remains readable as a benchmark. A resumable benchmark retains its
+one-round target. The summary identifies the round where the last invocation
+started. Its wall time and process-tree peak cover that invocation, while
+`sum_logged_round_seconds` covers all validated rounds in the history.
+
 ## Planned experiment and run order
 
 Defaults remain seed 42, stratified 80:10:10, five clients, alpha 0.5, MLP
@@ -290,9 +374,6 @@ client minimums and SHAP bounds unspecified; these explicit defaults and the
 Deduplication/atomic groups and the warning policy for scaled collisions are
 the user-approved preprocessing design changes. Full and filtered test metrics
 must accompany future results.
-
-The full centralized run requires approval after review of the one-epoch
-benchmark's validation results, peak memory and runtime estimates.
 
 After all remaining stages are implemented:
 
@@ -315,7 +396,7 @@ the dashboard bundle from the chosen federated run.
 Use seed 42, `configs/experiment.yaml`, experiment `nbaiot_dedup_raw32`.
 Resolved configs, source hashes, manifests and frozen indices document
 preparation. Final `RESULTS.md` and `VERIFICATION.md` await actual
-training and held-out evaluation. Step 5 metrics use validation only. SHAP selection
+training and held-out evaluation. Steps 5 and 6 use validation only. SHAP selection
 awaits a trained model and numerical reconstruction tests; explanations will
 use training-only backgrounds and keep contribution signs.
 
