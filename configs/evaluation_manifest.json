@@ -1,0 +1,109 @@
+{
+  "format_version": 1,
+  "experiment": "nbaiot_dedup_raw32",
+  "class_labels": [
+    "Benign",
+    "Gafgyt: Combo",
+    "Gafgyt: Junk",
+    "Gafgyt: Scan",
+    "Gafgyt: TCP",
+    "Gafgyt: UDP",
+    "Mirai: ACK",
+    "Mirai: Scan",
+    "Mirai: SYN",
+    "Mirai: UDP",
+    "Mirai: UDPplain"
+  ],
+  "dataset_manifest_sha256": "2593818c30fdee8dc49db359cdee8d72bace57959c2ae8ff1c46f7dafbf32442",
+  "partition_manifest_sha256": "ea4e8c8d7809d1bcd7fe1b7a55fd83278a7c28809375f1a30cdf90d74ec9104f",
+  "cohorts": {
+    "full_test": {
+      "file": "test_indices.npy",
+      "sha256": "f20ffee741f37ac6273d860760a12151d9472ddb762e5fe611218f063792e186",
+      "rows": 227819,
+      "support": [
+        51349,
+        6222,
+        3129,
+        3108,
+        10,
+        11,
+        28015,
+        25615,
+        31712,
+        55597,
+        23051
+      ]
+    },
+    "filtered_test": {
+      "file": "test_excluding_training_or_validation_indices.npy",
+      "sha256": "3d21433ef80228e88f860b0e3b224c764314cf8706f700298bddfd672b710d00",
+      "rows": 227587,
+      "support": [
+        51117,
+        6222,
+        3129,
+        3108,
+        10,
+        11,
+        28015,
+        25615,
+        31712,
+        55597,
+        23051
+      ]
+    }
+  },
+  "runs": {
+    "centralized": {
+      "directory": "nbaiot_dedup_raw32_centralized_baseline_8e5yv5ol",
+      "selection": {
+        "epoch": 48,
+        "validation_macro_f1": 0.8342256279631338
+      },
+      "config_sha256": "8eb51d35442d4b1203721f52fe967b62a29d75f5f06758eed456dc917cb9dd00",
+      "history_sha256": "fd7d5fef75d86bbd1419843c354cf80e57116e79e82fa0b4b98286785d15a646",
+      "models": {
+        "centralized": {
+          "file": "best_model.pt",
+          "sha256": "b30cefb46bcbac23e0fa67ddbdafa25288f4b9f8314dfe2d9acf3dabbc4c53cf"
+        }
+      }
+    },
+    "federated": {
+      "directory": "nbaiot_dedup_raw32_federated_full",
+      "selection": {
+        "round": 18,
+        "validation_macro_f1": 0.7940850646107271
+      },
+      "config_sha256": "8eb51d35442d4b1203721f52fe967b62a29d75f5f06758eed456dc917cb9dd00",
+      "history_sha256": "c73cb0482f2894fd18d47a546bb910d2bbaa5057f70fd6b8d160841ed79f8a36",
+      "models": {
+        "federated_global": {
+          "file": "best_model.pt",
+          "sha256": "9f0cc1cc23b38e5bc35f48a5a31fec4306e0322098782297ac8120ee3b6a01fc"
+        },
+        "client_0": {
+          "file": "best_round_client_0.pt",
+          "sha256": "39838bd3c28fd99fb33d3a46f5081e8de30a72b05a7ec3f9576ea72951bb7267"
+        },
+        "client_1": {
+          "file": "best_round_client_1.pt",
+          "sha256": "bfa74c653fcdf17d76ed56e8c99bcc432cd362a2c24a12f13742c4a4b9b38dcc"
+        },
+        "client_2": {
+          "file": "best_round_client_2.pt",
+          "sha256": "315d49d6c7b3ed3acbe3a7e7771deebd2fa9c4a984865274fa93ba409608430d"
+        },
+        "client_3": {
+          "file": "best_round_client_3.pt",
+          "sha256": "bf4448dfa33fecb1aed070cf55a45277d1eacbef9f44746ab8b8b3b2d042cd65"
+        },
+        "client_4": {
+          "file": "best_round_client_4.pt",
+          "sha256": "062d4474182a914ac864e8ceb0b561b0b783f7ecc0276895897ba35798cbacb7"
+        }
+      }
+    }
+  }
+}
