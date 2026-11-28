@@ -3,9 +3,9 @@
 Explainable Federated Intrusion Detection System for IoT Networks, a B.E.
 final-year project using N-BaIoT (Meidan et al., 2018).
 
-Implemented: **steps 1–4, preprocessing and client partitioning**.
-Training, evaluation, SHAP and the dashboard await approved later steps.
-No training or prediction results have been generated.
+Implemented through **step 5**, including the model factory and centralized
+baseline. The one-epoch benchmark reports validation metrics. Full training,
+held-out evaluation, federated learning, SHAP and the dashboard are pending.
 
 ## Setup and configuration
 
@@ -240,6 +240,44 @@ runtime/memory, checksums, resolved config and dataset manifest. Checks prove
 client disjointness, full training coverage, no held-out indices and unchanged
 prepared-data checksums. Prepared data is read only during partitioning.
 
+## Centralized baseline (step 5)
+
+Run the one-epoch benchmark with the repository virtual environment:
+
+```powershell
+.\.venv\Scripts\python.exe -m efids.train_centralized --config configs/experiment.yaml --benchmark
+```
+
+The trainer verifies the deduplicated prepared artifacts, the partition's
+dataset-manifest hash, each client checksum, and exact coverage of frozen
+training. It reads `X_scaled.npy` with the saved scaler already applied.
+The MLP produces logits for unweighted cross-entropy and Adam. Training uses
+every client row exactly once per epoch. To bound RAM and disk seeks, it sorts
+the union by row offset, shuffles blocks of one minibatch, then shuffles rows
+within pools of up to 16,384 examples at the default batch size. Seed 42
+controls initialization, dropout and the epoch ordering. Validation visits
+every validation row once with dropout disabled.
+
+Each invocation creates a separate directory under `runs/`. The benchmark
+runs one epoch. The ordinary command runs the configured 60 epochs. Each
+directory contains the resolved config, prepared and partition manifests,
+copies of the fitted scaler and label artifacts, and these training outputs:
+
+| File | Contents |
+|---|---|
+| `history.json` | Example-weighted mean training loss, training batch count, validation metrics and timings per epoch |
+| `best_model.pt`, `metrics.json` | Checkpoint with the highest validation macro F1, its per-class scores and support, accuracy, and confusion matrix. Ties retain the earliest epoch. |
+| `final_model.pt` | Checkpoint from the last epoch |
+| `summary.json` | Run mode, epoch counts, split sizes, input manifest hashes, elapsed time and peak process working set. Benchmark summaries also include runtime estimates. |
+
+The centralized estimate projects the measured training and validation time
+across the configured epochs. The federated estimate assumes sequential clients
+on the same device, three local epochs for every client in each of 20 rounds,
+and one global validation pass per round. It accounts for each client's final
+short batch. Startup, checkpoint I/O, aggregation, communication and any extra
+client evaluation add time. The full and filtered test sets are reserved for
+the final evaluation described above.
+
 ## Planned experiment and run order
 
 Defaults remain seed 42, stratified 80:10:10, five clients, alpha 0.5, MLP
@@ -253,9 +291,8 @@ Deduplication/atomic groups and the warning policy for scaled collisions are
 the user-approved preprocessing design changes. Full and filtered test metrics
 must accompany future results.
 
-Before any full step 5 training run, benchmark **one real-data epoch**, report
-peak memory and estimated centralized/federated time, and await explicit
-approval. No training has started.
+The full centralized run requires approval after review of the one-epoch
+benchmark's validation results, peak memory and runtime estimates.
 
 After all remaining stages are implemented:
 
@@ -278,7 +315,7 @@ the dashboard bundle from the chosen federated run.
 Use seed 42, `configs/experiment.yaml`, experiment `nbaiot_dedup_raw32`.
 Resolved configs, source hashes, manifests and frozen indices document
 preparation. Final `RESULTS.md` and `VERIFICATION.md` await actual
-training/evaluation in step 10; no training metrics exist yet. SHAP selection
+training and held-out evaluation. Step 5 metrics use validation only. SHAP selection
 awaits a trained model and numerical reconstruction tests; explanations will
 use training-only backgrounds and keep contribution signs.
 

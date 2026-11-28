@@ -135,6 +135,28 @@ def dirichlet_partition(train_indices: np.ndarray, labels: np.ndarray,
     raise PartitionError(f"Unable to meet client minimums after {settings.max_retries + 1} attempts ({settings.max_retries} retries): min_records={settings.min_records}, min_classes={settings.min_classes}, last_sizes={last_sizes}, last_label_variety={last_variety}, alpha={settings.alpha}, seed={seed}")
 
 
+def _verified_clients(directory, report, train, labels, settings):
+    if len(report["clients"]) != settings["num_clients"]:
+        raise ArtifactError("Saved client count differs")
+    clients = []
+    for client_id, client in enumerate(report["clients"]):
+        name = f"client_{client_id}_indices.npy"
+        if client["client_id"] != client_id or client["index_file"] != name:
+            raise ArtifactError("Saved client identity or filename differs")
+        index_path = directory / name
+        if _sha256(index_path) != client["sha256"]:
+            raise ArtifactError(f"Client index checksum mismatch: {index_path}")
+        clients.append(np.load(index_path, allow_pickle=False))
+    counts = validate_client_partition(clients, train, labels)
+    for client_id, client in enumerate(report["clients"]):
+        expected_counts = dict(zip(CLASS_LABELS, counts[client_id].tolist()))
+        if len(clients[client_id]) != client["records"] or client["per_class_counts"] != expected_counts:
+            raise ArtifactError("Saved client counts differ from indices")
+    if (counts.sum(axis=1) < settings["min_records"]).any() or ((counts > 0).sum(axis=1) < settings["min_classes"]).any():
+        raise ArtifactError("Saved clients fail configured minimums")
+    return clients, counts
+
+
 def _load_diagnostic_partition(directory, train, labels, settings, dependencies):
     path = Path(directory).resolve() / "partition_diagnostic.json"
     report = json.loads(path.read_text(encoding="utf-8"))
@@ -142,23 +164,7 @@ def _load_diagnostic_partition(directory, train, labels, settings, dependencies)
         raise ArtifactError("Diagnostic client settings differ from configured partition")
     if any(report["prepared_artifact_sha256"].get(name) != digest for name, digest in dependencies.items()):
         raise ArtifactError("Diagnostic clients refer to different frozen arrays")
-    if len(report["clients"]) != settings["num_clients"]:
-        raise ArtifactError("Diagnostic client count differs")
-    clients = []
-    for client_id, client in enumerate(report["clients"]):
-        name = f"client_{client_id}_indices.npy"
-        if client["client_id"] != client_id or client["index_file"] != name:
-            raise ArtifactError("Diagnostic client identity or filename differs")
-        index_path = path.parent / name
-        if _sha256(index_path) != client["sha256"]:
-            raise ArtifactError(f"Diagnostic client checksum mismatch: {index_path}")
-        clients.append(np.load(index_path, allow_pickle=False))
-    counts = validate_client_partition(clients, train, labels)
-    for client_id, client in enumerate(report["clients"]):
-        if len(clients[client_id]) != client["records"] or list(client["per_class_counts"].values()) != counts[client_id].tolist():
-            raise ArtifactError("Diagnostic client counts differ from saved indices")
-    if (counts.sum(axis=1) < settings["min_records"]).any() or ((counts > 0).sum(axis=1) < settings["min_classes"]).any():
-        raise ArtifactError("Diagnostic clients fail configured minimums")
+    clients, counts = _verified_clients(path.parent, report, train, labels, settings)
     retries = report["retries"]
     if type(retries) is not int or not 0 <= retries <= settings["max_retries"] or report["attempts"] != retries + 1:
         raise ArtifactError("Diagnostic retry accounting is invalid")
@@ -166,6 +172,24 @@ def _load_diagnostic_partition(directory, train, labels, settings, dependencies)
         indices.setflags(write=False)
     counts.setflags(write=False)
     return ClientPartition(tuple(clients), counts, retries), {"path": str(path), "sha256": _sha256(path), "client_indices_reused": True}
+
+
+def read_partition(directory, train, labels, settings, dependencies, manifest_hash):
+    """Read existing client files and prove they cover exactly the frozen training set."""
+    path = directory / "partition_manifest.json"
+    if not path.is_file():
+        raise ArtifactError(f"Missing saved partition manifest: {path}")
+    report = json.loads(path.read_text(encoding="utf-8"))
+    if report["settings"] != settings or report["frozen_input_sha256"] != dependencies:
+        raise ArtifactError("Existing partition settings or frozen inputs differ")
+    if (report["status"] != "complete" or report["prepared_manifest_sha256"] != manifest_hash
+            or tuple(report["class_labels"]) != CLASS_LABELS or report["training_records"] != len(train)):
+        raise ArtifactError("Saved partition does not match the complete prepared dataset")
+    clients, _ = _verified_clients(directory, report, train, labels, settings)
+    return {**report, "output_dir": str(directory)}, clients
+
+
+FROZEN_PARTITION_INPUTS = ("y.npy", "train_indices.npy", "validation_indices.npy", "test_indices.npy", "split_membership.npy")
 
 
 def run_partition(config: Config, logger=None, *, from_diagnostic=None) -> dict:
@@ -178,8 +202,7 @@ def run_partition(config: Config, logger=None, *, from_diagnostic=None) -> dict:
     try:
         dataset = verify_prepared(processed)
         dataset_manifest_hash = _sha256(processed / "dataset_manifest.json")
-        dependency_names = ("y.npy", "train_indices.npy", "validation_indices.npy", "test_indices.npy", "split_membership.npy")
-        dependencies = {name: dataset["artifacts"][name]["sha256"] for name in dependency_names}
+        dependencies = {name: dataset["artifacts"][name]["sha256"] for name in FROZEN_PARTITION_INPUTS}
         partition_settings = {**config.to_dict()["partition"], "seed": config.experiment.seed}
         if dataset["processing_config"]["seed"] != config.experiment.seed:
             raise ArtifactError("Config seed differs from the frozen split; no split is regenerated")
@@ -196,18 +219,9 @@ def run_partition(config: Config, logger=None, *, from_diagnostic=None) -> dict:
             if output.exists():
                 if not report_path.is_file():
                     raise ArtifactError(f"Incomplete partition exists: {output}")
-                report = json.loads(report_path.read_text(encoding="utf-8"))
-                if report["settings"] != partition_settings or report["frozen_input_sha256"] != dependencies:
-                    raise ArtifactError("Existing partition settings or frozen inputs differ")
-                clients = []
-                for client in report["clients"]:
-                    path = output / client["index_file"]
-                    if _sha256(path) != client["sha256"]:
-                        raise ArtifactError(f"Client index checksum mismatch: {path}")
-                    clients.append(np.load(path, allow_pickle=False))
-                validate_client_partition(clients, train, labels)
+                report, _ = read_partition(output, train, labels, partition_settings, dependencies, dataset_manifest_hash)
                 logger.info("Reused verified client partition")
-                return {**report, "output_dir": str(output)}
+                return report
             output.mkdir(parents=True)
             handler = logging.FileHandler(output / "partition.log", encoding="utf-8")
             handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
