@@ -3,8 +3,11 @@
 Explainable Federated Intrusion Detection System for IoT Networks, a B.E.
 final-year project using N-BaIoT (Meidan et al., 2018).
 
-The centralized baseline completed 60 epochs. Step 6 adds a Flower federated
-trainer and a one-round benchmark. Both trainers select on validation macro F1.
+The archived experiment trained a centralized baseline for 60 epochs and a
+five-client Flower model for 20 rounds. Validation macro F1 selected centralized
+epoch 48 and federated round 18. The dashboard serves the frozen round-18 model.
+The score tables and execution evidence are in [RESULTS.md](RESULTS.md) and
+[VERIFICATION.md](VERIFICATION.md).
 
 ## Setup and configuration
 
@@ -147,7 +150,7 @@ The first deduplicated run found zero raw vectors shared across splits and
 non-zero under the earlier policy. The finalized run records the scaled
 collisions as a warning and preserves the frozen rows and splits.
 
-### Full and filtered test evaluation (required in step 7)
+### Full and filtered test evaluation
 
 Use exact numeric equality of scaled float32 vectors, ignoring labels and
 treating signed zeros as equal. Matching training and matching validation are
@@ -217,8 +220,8 @@ Full device-pair/class overlap and checksums remain in
 `runs/nbaiot_gafgyt_provenance_check/`. Raw/scaled within-class counts agreed
 there. TCP and UDP have **too few unique records for reliable scores**: small
 validation/test supports mean individual predictions can move F1 substantially.
-The two conflicting vectors add ambiguity. Publish class support with future
-metrics. Deduplication changes distribution from the original row-weighted data.
+The two conflicting vectors add ambiguity. The results tables include support
+for each class. Deduplication changes the original row-weighted distribution.
 
 ## Client partitioning (IM2 data side)
 
@@ -362,6 +365,14 @@ one-round target. The summary identifies the round where the last invocation
 started. Its wall time and process-tree peak cover that invocation, while
 `sum_logged_round_seconds` covers all validated rounds in the history.
 
+## Frozen evaluation and comparison (step 7)
+
+Step 7 scored seven checkpoints on the full test and used the same predictions
+for the filtered test. The two attempts, JSON metrics, comparison tables and
+plots live under `runs/nbaiot_dedup_raw32_step7_evaluation/`. Each local model
+came from round 18, before aggregation, and used the same global test cohorts.
+[Evaluation commands, files and rerun protocol](docs/step7-evaluation.md)
+
 ## SHAP explanations and inference bundle (step 8)
 
 Build from the validation-selected global checkpoint at federated round 18.
@@ -493,44 +504,83 @@ with a generic JSON message and a server-side traceback. Prediction requests
 are stateless, their responses disable caching, and input records are never
 written by the app.
 
-## Planned experiment and run order
+## Reproducing the results
 
-Defaults remain seed 42, stratified 80:10:10, five clients, alpha 0.5, MLP
-115 → 128 → 64 → 11, ReLU, dropout 0.2, cross-entropy, Adam, learning rate
-0.001, batch 256. FedAvg weights by examples for 20 rounds, three local epochs
-and all clients. Centralized training uses the same union, scaler, model, seed
-and test set for 60 epochs (20 × 3). The report left dropout, centralized epochs,
-client minimums and SHAP bounds unspecified; these explicit defaults and the
-100-record training-only SHAP background document those choices.
-Deduplication/atomic groups and the warning policy for scaled collisions are
-the user-approved preprocessing design changes. Full and filtered test metrics
-must accompany future results.
-
-After all remaining stages are implemented:
+From `D:\ef-ids`, the following command regenerates the Markdown in memory
+from the saved JSON and compares it byte for byte with the published report.
+To write a separate copy, use `--output <new-file.md>` without `--check`.
 
 ```powershell
-.\.venv\Scripts\Activate.ps1
-python -m efids.preprocess --config configs/experiment.yaml
-python -m efids.data.partition --config configs/experiment.yaml
-python -m efids.train_centralized --config configs/experiment.yaml
-python -m efids.run_federated --config configs/experiment.yaml
-python -m efids.evaluate --run-dir runs/<run_name>
-python -m efids.build_bundle --run-dir runs/<run_name>
-flask --app efids.web:create_app run --host 127.0.0.1 --port 5000
+.\.venv\Scripts\python.exe -m scripts.make_results --check
 ```
 
-Use actual training directories for `<run_name>`, evaluate both runs and build
-the dashboard bundle from the chosen federated run.
+Step 10 did **not** rerun the real pipeline from raw CSVs through training.
+It verified the saved experiment to preserve the frozen models, the original
+test attempts and the inference bundle. The only fresh held-out predictions
+were the two preselected loopback requests. The full pytest suite also ran a
+small synthetic CSV-to-dashboard experiment in a temporary directory.
+[Verification log, test output and HTTP responses](VERIFICATION.md)
 
-## Reproducing results and limitations
+### Experiment order and output locations
 
-Use seed 42, `configs/experiment.yaml`, experiment `nbaiot_dedup_raw32`.
-Resolved configs, source hashes, manifests and frozen indices document
-preparation. Steps 5 and 6 select checkpoints on validation only. Step 7
-covers held-out evaluation, and Step 8 uses the frozen global checkpoint
-and training rows for SHAP. Final `RESULTS.md` and `VERIFICATION.md` are
-planned for Step 10.
+The archived experiment used seed 42 and `configs/experiment.yaml`.
+The table gives the original stage order. The evaluator and bundle builder
+use the frozen run identities. Their historical commands require fresh output
+destinations and are outside the saved-report procedure above.
 
-Simulated clients, dataset age, scarce TCP/UDP support, conflicting labels,
-changed class distributions and dependence beyond exact duplicates limit later
-claims. This academic prototype has no production security guarantees.
+| Order | Entrypoint or procedure | Archived output |
+| --- | --- | --- |
+| 1 | `python -m efids.preprocess --config configs/experiment.yaml`; the interrupted historical attempt used the finalization procedure above | `data/processed/nbaiot_dedup_raw32/` and `runs/nbaiot_dedup_raw32_preprocess/` |
+| 2 | `python -m efids.data.partition --config configs/experiment.yaml`; the archived run reused verified diagnostic client files | `runs/nbaiot_dedup_raw32_partition/` |
+| 3 | `python -m efids.train_centralized --config configs/experiment.yaml` | `runs/nbaiot_dedup_raw32_centralized_baseline_8e5yv5ol/` |
+| 4 | `python -m efids.run_federated --config configs/experiment.yaml --run-dir runs/nbaiot_dedup_raw32_federated_full` | `runs/nbaiot_dedup_raw32_federated_full/` |
+| 5 | `python -m efids.evaluation_manifest --centralized <central-run> --federated <federated-run> --output <new-manifest>` | `configs/evaluation_manifest.json` |
+| 6 | `python -m efids.evaluate --run-dir <run>` once for each frozen training run, then `python -m efids.plots --reports <central-report> <federated-report> --output-dir <new-comparison>`. Exact paths appear in the Step 7 section. | `runs/nbaiot_dedup_raw32_step7_evaluation/{centralized,federated,comparison}/` |
+| 7 | `python -m efids.build_bundle --run-dir runs/nbaiot_dedup_raw32_federated_full` | `runs/nbaiot_dedup_raw32_federated/bundle/` and the published digest `configs/inference_bundle.sha256` |
+| 8 | `flask --app efids.web:create_app run --host 127.0.0.1 --port 5000` | Dashboard at `http://127.0.0.1:5000/` |
+
+### Departures and implementation choices
+
+- Raw float32 deduplication before splitting reduced 7,062,606 accepted rows
+  to 2,278,178 labeled records (2,278,176 distinct vectors). Two vectors carry
+  conflicting labels. Each retained label pair stays together within one split.
+  The earlier 2,277,013 count used scaled inputs under the original scaler.
+  Cleaning rejects incomplete records without imputation. Training uses every
+  retained training row with unweighted cross-entropy and no resampling.
+- Scaling introduced exact cross-split matches for 341 vectors across 1,431
+  rows. The historical preprocessing stop led to saved-array finalization,
+  verified diagnostic client reuse and the two-cohort evaluation. Filtering
+  removes 232 benign test rows. Per-class metrics, support and macro F1
+  accompany accuracy for both cohorts.
+- Five logical clients run sequentially in one process on the 7.78 GiB Windows
+  host. Flower handles serialization and example-weighted FedAvg. Ray and
+  network transport are absent. Pooled client validation confusion counts
+  cover the global validation set each round. The server can resume at a
+  completed round.
+- The prompt left several settings open. The baseline uses 60 epochs, dropout
+  0.2, CPU minibatches with bounded shuffling, and the earliest maximum
+  validation macro F1. Clients require 100 rows and two classes, with up to
+  1,000 retries, and start fresh Adam state each round. SHAP uses DeepExplainer
+  on the predicted logit with disjoint 100-row training samples for background
+  and importance. The dashboard displays the top ten signed contributions.
+- Outputs are stage-specific. Training directories hold validation histories
+  and checkpoints, Step 7 holds test metrics and plots, and the pinned bundle
+  holds the explainer artifacts. Separate commits cover deduplication,
+  finalization and relocation. Historic absolute output paths are preserved.
+  Step 10 used a saved-run audit and synthetic integration test in place of a
+  fresh full-scale pipeline run.
+
+### Limitations
+
+Federated Mirai ACK recall was 0.463966 on both historical test cohorts,
+compared with 0.991469 for the centralized model. Most missed ACK examples
+were labeled Mirai UDP. Gafgyt TCP and UDP have only 10 and 11 test records
+respectively. The training-sample SHAP chart has no predicted TCP or UDP rows.
+[Per-class counts and confusion matrices](RESULTS.md)
+
+N-BaIoT dates from 2018. Its nine devices contributed repeated traffic, and
+deduplication changes the class frequencies. Record-level splits across
+devices provide no measure of generalization to an unseen device, flow or
+time period. Simulated clients provide no measurement of network cost or
+privacy guarantees. The local dashboard is an academic prototype without
+production security guarantees.

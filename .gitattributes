@@ -1,0 +1,3 @@
+# Keep the generated evidence documents byte-identical on Windows checkouts.
+/RESULTS.md text eol=lf
+/VERIFICATION.md text eol=lf
