@@ -1,0 +1,154 @@
+\chapter{System Design}
+\section{System architecture / Block diagram}
+Figure~\ref{fig:architecture} shows the five modules and the Flower
+message boundary. All modules share a fixed feature schema and class order.
+
+\begin{figure}[H]
+\centering
+{\setstretch{1.05}\input{figures/architecture}}
+\caption{EF-IDS modules and data flow}
+\label{fig:architecture}
+\SourceNote{\path{README.md}, \path{efids/federated/inprocess.py},
+\path{efids/federated/client.py}, \path{efids/federated/server.py},
+\path{efids/evaluate.py}, \path{efids/build_bundle.py} and \path{efids/web/routes.py}.}
+\end{figure}
+
+Preprocessing runs offline on one host. Once client indices are assigned,
+traffic rows stay on the client side of Flower fit and evaluation.
+The server sees model parameters, example counts, aggregate metrics and
+the identifiers needed for the round and validation slice. These are
+logical boundaries within the same process.
+
+\section{Each module description}
+\subsection{IM1 Data Ingestion and Preprocessing}
+IM1 checks the N-BaIoT device layout and ordered feature columns.
+It rejects invalid records, retains one representative per raw
+float32 vector and label, freezes stratified splits and fits the
+training-only scaler. The prepared arrays retain row-level provenance
+for the record that survives deduplication. The manifest ties array
+hashes, the scaler, the label order and the equality audits to one
+experiment.
+
+\subsection{IM2 Client Partitioning and Local Training}
+The partitioner assigns each training row to one logical client.
+The centralized baseline trains separately on the union of those
+assignments. Each federated fit receives the same global parameters
+at the start of a round and runs the local trainer over its own rows.
+The saved client checkpoints at the selected round are the locally
+trained models before aggregation.
+
+\subsection{IM3 Flower Server and Aggregation}
+Flower coordinates fit and evaluation (Table~\ref{tab:infounit}).
+After weighted aggregation, clients score the
+new global model on disjoint slices of the frozen validation rows.
+Summing their confusion matrices lets the server compute a single
+macro F1 over the global validation set.
+
+\begin{table}[H]
+\centering\small\setstretch{1.13}
+\caption{Information exchanged between a client and the Flower server}
+\label{tab:infounit}
+\begin{tabularx}{\textwidth}{@{}L{.25\textwidth}L{.19\textwidth}Y@{}}
+\toprule
+Message & Direction & Payload \\
+\midrule
+Fit instruction & Server to client & Current global tensors and base model version \\
+Fit response & Client to server & Updated tensors, training example count,
+client ID, base version, loss, local epochs, batches and elapsed seconds \\
+Evaluation instruction & Server to client & Aggregated tensors,
+model version and validation slice bounds \\
+Evaluation response & Client to server & Validation example count,
+loss, model version and serialized confusion counts \\
+\bottomrule
+\end{tabularx}
+\TableNote{Raw traffic remains in the local loaders throughout Flower fit
+and evaluation.}
+\SourceNote{\path{efids/federated/client.py}, \path{efids/federated/server.py}
+and \path{efids/federated/inprocess.py}.}
+\end{table}
+
+\subsection{IM4 Global Detection and SHAP Explanation}
+The bundle binds the selected global checkpoint to the feature order,
+training-fitted scaler, label map and background rows drawn from training.
+For a raw record, the inference function validates and scales the
+features, selects the class, computes its softmax confidence and explains
+its logit. It returns the class, status, confidence, base value, target
+and reconstructed logits, reconstruction error and signed contributions.
+
+\subsection{IM5 Evaluation and Flask Dashboard}
+The offline evaluator consumes frozen checkpoints, prepared features and
+two frozen test-index sets. The app loads the pinned bundle for prediction
+and reads the checksummed reports and training histories for its metrics
+views. The browser lets analysts select a checkpoint for metric comparison
+and submit one record for explanation. Predictions use the federated global
+bundle throughout.
+
+\subsection{Data model}
+The experiment stores arrays, serialized models and JSON manifests and
+reports on disk. The browser and Flask API use in-memory request and
+response objects for record analysis.
+
+\begin{table}[H]
+\centering\small\setstretch{1.10}
+\caption{Logical data model of EF-IDS}\label{tab:datamodel}
+\begin{tabularx}{\textwidth}{@{}L{.23\textwidth}Y@{}}
+\toprule
+Artefact & Files and contents \\
+\midrule
+Prepared records & \path{X_raw.npy}, \path{X_scaled.npy} and \path{y.npy}.
+  Aligned raw and scaled float32 vectors and fixed class IDs. \\
+Frozen row sets & \path{*_indices.npy} and \path{split_membership.npy}.
+  Train, validation, test and derived test-match offsets and split membership. \\
+Row provenance & \path{source_file_ids.npy}, \path{source_row_numbers.npy},
+  \path{retained_source_indices.npy}. File ID, logical source row and accepted-row offset. \\
+Preparation contract & \path{dataset_manifest.json}, \path{scaler.pkl},
+  \path{label_encoder.pkl}, \path{label_map.json}. Schema, counts, hashes, fitted
+  transform and label order. \\
+Client partitions & \path{partition_manifest.json}, \path{client_*_indices.npy}
+  store training assignments, class counts, settings and hashes. \\
+Training state & \path{history.json}, \path{metrics.json}, \path{best_model.pt},
+  \path{final_model.pt}, \path{resume.pt}. Histories, validation scores, selected
+  and final checkpoints and federated resume state. \\
+Frozen evaluation & \path{configs/evaluation_manifest.json}, \path{attempt.json},
+  \path{metrics.json}. Identities of the selected checkpoints and cohorts,
+  inference attempt, scores and confusion counts. \\
+Serving bundle & \path{manifest.json} and \path{manifest.sha256}.
+  Model identity and hashes for the predictor, transform and SHAP artefacts. \\
+\bottomrule
+\end{tabularx}
+\SourceNote{\DatasetManifestPath, \PartitionManifestPath,
+\path{configs/evaluation_manifest.json} and
+\path{runs/nbaiot_dedup_raw32_federated/bundle/manifest.json}.}
+\end{table}
+
+\clearpage
+\subsection{Relationships between modules}
+Dataset and partition hashes link the prepared records to each training
+run. The evaluation manifest links the selected checkpoints to the
+test-index hashes. The bundle manifest links the dashboard predictor
+to that same evaluation identity. SQLite is temporary working storage
+for exact vector comparison when a fingerprint has a true collision.
+The application reads saved artefacts and returns stateless predictions.
+
+\section{Project plan}
+Table~\ref{tab:plan} records the project work sequence. Calendar periods
+require the department-approved schedule.
+
+\begin{table}[H]
+\centering\small\setstretch{1.13}
+\caption{Project plan}\label{tab:plan}
+\begin{tabularx}{\textwidth}{@{}cYL{.23\textwidth}@{}}
+\toprule
+Phase & Work recorded in the project & Approved period \\
+\midrule
+1 & Problem definition, literature survey and data contract & To be confirmed \\
+2 & Preprocessing, provenance checks and frozen data splits & To be confirmed \\
+3 & Client allocation, centralized baseline and federated training & To be confirmed \\
+4 & Frozen checkpoint evaluation on both test cohorts & To be confirmed \\
+5 & SHAP bundle and Flask analyst dashboard & To be confirmed \\
+6 & Saved-run verification and report preparation & To be confirmed \\
+\bottomrule
+\end{tabularx}
+\SourceNote{The experimental stage order is recorded in \path{README.md},
+\path{docs/step7-evaluation.md} and \path{VERIFICATION.md}.}
+\end{table}

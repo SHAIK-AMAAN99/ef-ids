@@ -1,0 +1,371 @@
+\chapter{Testing \& Results}
+\section{Software testing}
+The final verification separates archived experiment outputs from fresh
+checks. Steps 3--8 supplied the original preparation and partition
+artefacts, training checkpoints, test inference and SHAP trials.
+Step~10 audited those outputs and verified the bundle. It did not
+rerun preprocessing or training from the raw CSVs, and it did not
+rescore either real test cohort. The only new real held-out predictions
+were two loopback requests. The pytest run included a fresh end-to-end
+test using temporary synthetic CSVs, as recorded in
+\path{VERIFICATION.md}.
+
+The artefact audit streamed source and prepared file hashes, verified
+frozen split and client coverage, independently reconstructed
+training-only scaler statistics and checked the scaled rows against the
+fitted transform. It checked test cohort identity and ordered membership,
+confirmed validation-based checkpoint selection and recomputed test
+metrics from saved confusion counts. Bundle verification included the
+pinned manifest, payloads, frozen checkpoint and SHAP training rows.
+These results are in \path{VERIFICATION.md} and
+\path{runs/step10_verify_20261129_145227_06787c/checks.jsonl}.
+
+The integration test exercised preprocessing, partitioning, centralized
+training, two Flower rounds, checkpoint freezing, evaluation, plotting,
+bundle creation and Flask in \path{tests/test_pipeline.py}. It ran in a
+temporary directory. Test module counts below come from grouping JUnit
+cases by module.
+
+\section{Dataset}
+\subsection{N-BaIoT records and features}
+The data contain \FeatureCount{} engineered features in the fixed column
+order. All \IngestedRows{} input rows passed validation. Deduplication
+removed \RemovedDuplicates{} same-label repeats and preserved
+\RetainedRows{} labelled rows. There are \DistinctRawRows{} distinct raw
+float32 inputs. Both conflicting Gafgyt TCP/UDP pairs are in training.
+The preparation manifest supplies these counts and group assignments.
+\EvidenceTable{dataset}{N-BaIoT dataset statistics}{\DatasetManifestPath.}
+
+\subsection{Splits and client partitions}
+The raw cross-split audit found \RawOverlappingVectors{} exact overlaps.
+The scaled audit found \OverlappingVectors{} shared vectors covering
+\OverlappingRows{} rows across train, validation and test. The approved
+finalisation recorded this departure from fully disjoint model inputs.
+Within the full test cohort, \TrainMatchRows{} rows match training and
+\ValidationMatchRows{} match validation, including \BothMatchRows{}
+that match both. Their union is
+\(\TrainMatchRows+\ValidationMatchRows-\BothMatchRows=\RemovedTestRows\)
+rows. All \RemovedTestRows{} removed rows were Benign, lowering only
+that class's support from \FullBenignRows{} to \FilteredBenignRows{}.
+Filtering leaves \FilteredTestRows{} of \FullTestRows{} rows in frozen
+test order and retains test-only repeats.
+\SourceNote{\DatasetManifestPath.}
+
+Table~\ref{tab:partition} gives the training sizes and class coverage of
+each client. The local checkpoints are evaluated on the same global test
+cohorts as the centralized and global models, so differences in their
+reported support arise from cohort filtering.
+
+\subsection{Attack categories}
+Table~\ref{tab:dataset-classes} contrasts accepted and retained class
+counts and shows the resulting support of each class in all splits.
+Benign is class ID 0. The Gafgyt and Mirai subtypes preserve separate
+labels even where their file names are the same.
+\EvidenceTable{dataset-classes}{Class order and support before and after deduplication}
+  {\DatasetManifestPath{} and \path{configs/evaluation_manifest.json}.
+  Full and Filtered denote the two test cohorts. All \RemovedTestRows{}
+  removed rows were Benign. Only Benign support drops, from
+  \FullBenignRows{} to \FilteredBenignRows{}.}
+
+\subsection{External validation status}
+Both test cohorts are record-level splits of N-BaIoT. They establish
+performance for the archived indices. Generalisation to unseen devices,
+flows, time periods and other datasets remains unmeasured.
+
+\section{Test cases and dashboard evidence}
+The archived full pytest run recorded \TestsPassed{} passed,
+\TestWarnings{} warnings in \TestSeconds{}\,s, and exit code 0.
+JUnit recorded \TestFailures{} failures, \TestErrors{} errors and
+\TestSkipped{} skipped. Table~\ref{tab:test-suite} reports the suite
+coverage and counts from that run.
+\EvidenceTable{test-suite}{Executed pytest cases by module}
+  {\path{runs/step10_verify_20261129_145227_06787c/pytest.xml} and
+  \path{runs/step10_verify_20261129_145227_06787c/pytest.stdout.txt}.}
+
+The Flask factory was also exercised over HTTP. Health and saved metrics
+returned HTTP 200. The two prediction requests used the first
+ground-truth benign and first ground-truth attack records in frozen
+filtered-test order, chosen before scoring. Their replies returned HTTP
+200 and identified Benign (NORMAL) and Mirai: UDP (ATTACK), respectively.
+Table~\ref{tab:loopback} gives confidence and the reconstruction error.
+See \path{VERIFICATION.md} for the archived HTTP checks.
+
+Figures~\ref{fig:dashboard-normal} and \ref{fig:dashboard-attack}
+are illustrative captures from the running app on records separate
+from those in Table~\ref{tab:loopback}. The Benign capture shows
+100.00\%, the percentage equivalent of the archived confidence of
+1.000000 at offset~2. Its input and SHAP values differ from the
+archived record. The attack capture predicts Mirai: Scan. The archived
+response at offset~0 predicts Mirai: UDP. Both captures show the top
+\TopFeatures{} signed contributions with reconstruction collapsed.
+
+\section{Results}
+\subsection{Verification of the evaluation harness}
+Step~7 checked the dataset and partition digests, cohort support, index
+order and the identities of all seven checkpoints. It scored every full
+test row once per checkpoint and derived the filtered results using the
+same predictions. Step~10 audited the saved attempts and metrics against
+their recorded digests and confusion counts. Classification scores in the
+following tables are fractions rounded to six decimal places. Counts are
+integers from the saved evidence. See \path{docs/step7-evaluation.md},
+\path{configs/evaluation_manifest.json} and \path{VERIFICATION.md}.
+
+\subsection{Centralized baseline}
+The validation selection covered \CentralEpochs{} epochs on
+\ValidationRows{} validation rows. Epoch \CentralEpoch{} achieved
+validation accuracy \CentralValAcc{} and macro F1 \CentralValFone{}.
+The final epoch recorded accuracy \CentralFinalValAcc{} and macro F1
+\CentralFinalValFone{}, as recorded in \CentralHistoryPath. The test
+results of the selected
+checkpoint appear in Table~\ref{tab:centralized-scores}.
+\EvidenceTable{centralized-scores}{Centralized test results at epoch \CentralEpoch}
+  {\CentralMetricsPath.}
+
+\subsection{Federated client and global-model results}
+The global model at round \FederatedRound{} achieved validation
+accuracy \FederatedValAcc{} and macro F1 \FederatedValFone{}. The last
+round recorded \FederatedFinalValAcc{} accuracy and
+\FederatedFinalValFone{} macro F1 in \FederatedHistoryPath.
+The frozen round-\FederatedRound{}
+checkpoint is the one served by the dashboard.
+
+\EvidenceTable{federated_global-scores}{Federated global test results at round \FederatedRound}
+  {\FederatedMetricsPath.}
+
+On the full test, the centralized model led by \FullAccuracyGap{}
+percentage points of accuracy, calculated as \(100\) times the
+difference between the fractions in Tables~\ref{tab:centralized-scores}
+and \ref{tab:federated_global-scores}. The federated global checkpoint
+had higher macro precision on the same cohort. Filtering
+had little effect on aggregate scores. The difference in Mirai ACK
+recall persisted across both cohorts.
+
+\EvidenceTable{client-scores}{Round-\FederatedRound{} local checkpoint results}
+  {\FederatedMetricsPath{} and \PartitionManifestPath.
+  Train denotes local training size. Test supports are \FullTestRows{}
+  (full) and \FilteredTestRows{} (filtered) for every client model.}
+
+The local models started from round 17 and completed \LocalEpochs{}
+local epochs before round-\FederatedRound{} aggregation
+(\FederatedHistoryPath). In Table~\ref{tab:client-scores}, Client 4
+achieved the highest accuracy among the local models on both cohorts.
+Client 3 achieved the highest macro F1 among the local models on both.
+The global model exceeded every local model in macro F1 on both cohorts.
+The joint comparison in Figure~\ref{fig:global-scores} shows the
+four headline measures for the primary checkpoints.
+
+\begin{figure}[H]
+\centering
+\ReportGraphic{global-scores}
+\caption{Centralized and federated global measures on the full test cohort}
+\label{fig:global-scores}
+\SourceNote{\CentralMetricsPath{} and \FederatedMetricsPath.}
+\end{figure}
+
+\subsection{Class-wise results and convergence}
+Figure~\ref{fig:class-f1} compares all seven full-test class F1 scores.
+Tables~\ref{tab:centralized-classes}--\ref{tab:client_4-classes} give
+precision, recall, F1 and support for every checkpoint and cohort.
+
+\begin{figure}[H]
+\centering
+\ReportGraphic{class-f1}
+\caption{Class-wise F1 for all seven checkpoints on the full test cohort}
+\label{fig:class-f1}
+\SourceNote{\CentralMetricsPath{} and \FederatedMetricsPath.
+Heatmap scores are displayed to three decimal places.}
+\end{figure}
+
+\EvidenceTable{centralized-classes}{Centralized per-class results on both test cohorts}
+  {\CentralMetricsPath.}
+\EvidenceTable{federated_global-classes}{Federated global per-class results on both test cohorts}
+  {\FederatedMetricsPath.}
+\EvidenceTable{client_0-classes}{Client 0 per-class results on both test cohorts}
+  {\FederatedMetricsPath.}
+\EvidenceTable{client_1-classes}{Client 1 per-class results on both test cohorts}
+  {\FederatedMetricsPath.}
+\EvidenceTable{client_2-classes}{Client 2 per-class results on both test cohorts}
+  {\FederatedMetricsPath.}
+\EvidenceTable{client_3-classes}{Client 3 per-class results on both test cohorts}
+  {\FederatedMetricsPath.}
+\EvidenceTable{client_4-classes}{Client 4 per-class results on both test cohorts}
+  {\FederatedMetricsPath.}
+
+Figure~\ref{fig:convergence} plots the validation metrics from every
+completed epoch and round. Macro F1 fluctuated across the training
+histories, and the final epoch and round each had lower validation
+macro F1 than the selected checkpoint.
+
+\begin{figure}[H]
+\centering
+\ReportGraphic{convergence}
+\caption{Validation accuracy and macro F1 by centralized epoch and federated round}
+\label{fig:convergence}
+\SourceNote{\CentralHistoryPath{} and \FederatedHistoryPath.
+Dashed lines mark epoch \CentralEpoch{} and round \FederatedRound{}.
+The score axis is cropped to expose variation.}
+\end{figure}
+
+\subsection{Confusion matrices}
+Figures~\ref{fig:federated-confusion} and \ref{fig:centralized-confusion}
+show full-test counts. Cell colour is the count divided by the support of
+its true class. On both cohorts, federated Mirai ACK recall was
+\FederatedAckRecall{} and centralized recall was \CentralAckRecall{}.
+The global model recognised \AckTruePos{} of \AckSupport{} Mirai ACK
+records, predicted Mirai UDP for \AckAsUdp{} and predicted Mirai UDPplain
+for \AckAsUdpplain{}. For both primary models the filtered matrix differs
+only in the Benign-to-Benign cell, which decreases by \RemovedTestRows{}.
+The archived matrices and per-class metrics are in \CentralMetricsPath{}
+and \FederatedMetricsPath.
+
+\begin{figure}[H]
+\centering
+\ReportGraphic{confusion-federated_global}
+\caption{Federated global confusion matrix on the full test cohort}
+\label{fig:federated-confusion}
+\SourceNote{\FederatedMetricsPath. Colour is the row percentage and
+each cell label is an exact count.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\ReportGraphic{confusion-centralized}
+\caption{Centralized confusion matrix on the full test cohort}
+\label{fig:centralized-confusion}
+\SourceNote{\CentralMetricsPath. Colour is the row percentage and
+each cell label is an exact count.}
+\end{figure}
+
+\subsection{SHAP validation}
+The bundle compared DeepExplainer, GradientExplainer and KernelExplainer
+using the same \BackgroundRows{} background rows and the first three
+explanation rows. The predicted classes were Mirai Scan, Gafgyt Combo
+and Mirai SYN. Table~\ref{tab:shap-methods} reports the maximum absolute
+reconstruction error across the three explanation probes and the number
+meeting the configured tolerance.
+
+\begin{table}[H]
+\centering\small\setstretch{1.13}
+\caption[SHAP explainer comparison on three explanation probes]{SHAP explainer
+comparison on three explanation probes (the first three of \ShapExplanationRows{}
+explanation rows used for importance, with \BackgroundRows{} shared background
+rows). Total seconds are the recorded local trial durations from
+\mbox{\path{verification.json}}.}
+\label{tab:shap-methods}
+\input{tables/shap-methods}
+\SourceNote{\BundleVerificationPath.}
+\end{table}
+
+DeepExplainer uses the MLP's linear and ReLU rules and passed the
+reconstruction check on \ShapPassRows{} of \ShapExplanationRows{}
+explanation rows, with maximum absolute error \ShapMaxError{} logit
+units. KernelExplainer also passed on the three probes. Its aggregate
+reconstruction follows from the weighted regression with the tested
+budget. GradientExplainer exceeded the tolerance on all three probes
+with 200 reference and interpolation draws.
+\SourceNote{\BundleVerificationPath.}
+
+Global importance is each feature's mean absolute predicted-class
+contribution across the \ShapExplanationRows{} explanation rows.
+Figure~\ref{fig:shap-importance} shows the top \TopFeatures{} features.
+
+\begingroup
+\setlength{\intextsep}{5pt}
+\begin{figure}[H]
+\centering
+\ReportGraphic{shap-importance}
+\captionsetup{skip=6pt}
+\caption[Top features by mean absolute SHAP contribution]{Top features by mean absolute
+SHAP contribution. The \ShapExplanationRows{} explanation rows contain
+\ShapClassCount{} predicted classes and no predicted Gafgyt TCP or UDP rows.}
+\label{fig:shap-importance}
+\SourceNote{Ranking and row count from
+\path{runs/nbaiot_dedup_raw32_federated/bundle/shap_importance.json}.
+\BundleVerificationPath{} records the predicted class ID for each row.
+The nine-class count is the number of distinct predicted class IDs among the
+\ShapExplanationRows{} explanation rows.}
+\end{figure}
+\endgroup
+
+\begin{landscape}
+\setlength{\intextsep}{0pt}
+\setlength{\parskip}{4pt}
+\thispagestyle{empty}
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth,height=4.62in,keepaspectratio]{figures/dashboard_normal.png}
+\caption{Illustrative EF-IDS dashboard capture showing NORMAL (Benign)}
+\label{fig:dashboard-normal}
+\SourceNote{Author-supplied capture of the running Flask app at
+\url{http://127.0.0.1:5000/}, \path{report/figures/dashboard_normal.png}.
+The display reads 100.00\% softmax confidence.}
+\end{figure}
+\vfill
+\noindent{\fontsize{10}{12}\selectfont\DepartmentFooter\hfill\thepage}\par
+\clearpage
+\thispagestyle{empty}
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth,height=4.62in,keepaspectratio]{figures/dashboard_attack.png}
+\caption{Illustrative EF-IDS dashboard capture showing ATTACK (Mirai: Scan)}
+\label{fig:dashboard-attack}
+\SourceNote{Author-supplied capture of the running Flask app at
+\url{http://127.0.0.1:5000/}, \path{report/figures/dashboard_attack.png}.
+The display reads 100.00\% softmax confidence.
+The archived offset-0 record in Table~\ref{tab:loopback} is Mirai: UDP
+and is not the record shown in this capture.}
+\end{figure}
+\vfill
+\noindent{\fontsize{10}{12}\selectfont\DepartmentFooter\hfill\thepage}\par
+\end{landscape}
+
+\EvidenceTable{loopback}{Archived loopback predictions on two filtered test records}
+  {\path{runs/step10_verify_20261129_145227_06787c/http/selection.json} and the corresponding
+  \path{*.http.json} and \path{*.response.json} files. Offsets are zero-based
+  positions in the filtered cohort. Error is the absolute logit reconstruction error.}
+
+\subsection{Gafgyt provenance and cross-device repetition}
+The archived provenance audit checked \ArchivesChecked{} RARs against
+\AttackFilesChecked{} extracted attack CSVs. It found zero size
+or CRC32 mismatches and no missing CRC32 values. The
+\BenignFilesNotCovered{} benign CSVs are outside those archives.
+An independent parse of \GafgytParsedRows{} Gafgyt input rows found
+zero mismatches with cached features, class labels, file IDs or
+logical row numbers. The aggregate is the sum of the saved per-file
+row counts. The scope extends to the supplied CSVs and caches.
+Verification of packet-to-feature extraction would require the source
+packet captures and extraction process.
+
+\EvidenceTable{gafgyt-repetition}{Gafgyt raw float32 repetition across devices}
+  {\path{runs/nbaiot_gafgyt_provenance_check/overlap_checks.json},
+  \path{runs/nbaiot_gafgyt_provenance_check/archive_checks.json} and
+  \path{runs/nbaiot_gafgyt_provenance_check/raw_label_overlap.json}.}
+
+Only \TcpTestRows{} Gafgyt TCP and \UdpTestRows{} Gafgyt UDP records
+remain in each test cohort (Table~\ref{tab:dataset-classes}).
+Each individual prediction can substantially change the reported
+scores for these classes. The preparation manifest records two raw
+vectors with conflicting TCP and UDP labels, which are ambiguous for
+a deterministic model.
+
+\subsection{Limitations}
+\begin{itemize}[leftmargin=*,topsep=4pt,itemsep=3pt,parsep=0pt]
+\item N-BaIoT is a 2018 dataset \cite{nbaiot}. Deduplication changes class frequencies,
+      especially for repeated Gafgyt traffic. Record-level splits do not
+      measure generalisation to new devices, flows or time periods.
+\item The filtered cohort addresses exact scaled test matches with training
+      or validation. Independence of flows and devices remains unmeasured.
+\item Federated Mirai ACK recall is \FederatedAckRecall{} on both cohorts
+      versus \CentralAckRecall{} centralized, with most missed ACKs
+      labelled Mirai UDP. The scarce TCP and UDP supports limit
+      class-specific conclusions. The training SHAP chart contains no
+      predictions for those two classes.
+\item The logical clients share a host. Network costs and trust isolation
+      remain unmeasured. Federated learning provides no formal privacy guarantee.
+\item Step~10 audited frozen artefacts, made two held-out loopback predictions
+      and ran a synthetic integration test. A fresh raw-data pipeline run was outside the audit.
+\item The local academic dashboard covers loopback serving. Production
+      authentication, transport security and operational controls remain out of scope.
+\end{itemize}
+\SourceNote{\path{README.md}, \path{RESULTS.md}, \BundleVerificationPath{}
+and \path{VERIFICATION.md}.}

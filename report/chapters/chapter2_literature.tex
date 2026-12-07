@@ -1,0 +1,189 @@
+\chapter{Background / Literature Survey}
+\section{Survey of major area relevant to project}
+\subsection{From centralized to data-local IoT intrusion detection}
+Network IDSs use communication behaviour to identify benign or malicious
+traffic. Signature-based systems recognise known patterns. Machine-learning
+systems learn discriminating patterns from data. A camera, thermostat and gateway differ in their traffic volumes,
+timing and peer relationships. A detector fitted in one environment may
+therefore encounter a different distribution in another.
+
+Pooling data in a centralized system simplifies optimisation and allows
+each batch to draw examples across sites. Traffic metadata can reveal
+operating patterns, and pooling creates a common repository that needs
+appropriate access controls. Policy, network capacity and site ownership
+may each constrain routine record transfer. A federated coordinator can
+send model parameters to clients, collect updates and aggregate them.
+The coordinator still handles individual updates in ordinary FedAvg.
+
+\subsection{Foundational works [1]--[4]}
+Meidan \textit{et al.} introduced N-BaIoT and used device-specific deep
+autoencoders for network-based IoT botnet detection \cite{nbaiot}. Their
+dataset supplies traffic statistics from benign device operation and
+Mirai and Bashlite (Gafgyt) activity. EF-IDS uses the published features
+for supervised multiclass classification.
+
+McMahan \textit{et al.} formulated Federated Averaging (FedAvg) \cite{fedavg}.
+A client performs several local optimisation steps between exchanges with
+the coordinator, which averages client parameters with example-count
+weights. EF-IDS uses this strategy and compares the global checkpoint with
+the local checkpoints from the same selected round.
+
+Lundberg and Lee proposed SHAP as a unified framework for additive feature
+attribution based on Shapley values \cite{shap}. EF-IDS uses signed
+attributions to quantify how a feature affects the score of the selected
+class relative to the model's background output.
+
+Beutel \textit{et al.} introduced Flower as a framework for federated
+learning across execution environments \cite{flower}. Its separation of
+client, server and strategy supports EF-IDS's local Flower adapters and
+standard aggregation. The experiment supplies its own in-process transport.
+
+\subsection{IoT botnet datasets and detection models}
+N-BaIoT provides engineered traffic statistics over decay windows.
+Feature groups include packet weight, mean,
+magnitude, radius, covariance and jitter. Classifying these features
+allows the dashboard to show both an operational benign/attack status
+and the predicted attack subtype. EF-IDS uses logical clients with
+different class mixtures. Client identifiers in the experiment refer to
+partitions, while source device identifiers describe record provenance.
+
+\subsection{Comparison of related work}
+Table~\ref{tab:litsurvey} compares the contributions of the four works
+within the scope of the project.
+\begin{table}[H]
+\centering\small\setstretch{1.12}
+\caption{Summary of related work}\label{tab:litsurvey}
+\begin{tabularx}{\textwidth}{@{}L{.18\textwidth}L{.17\textwidth}YY@{}}
+\toprule
+Reference & Area & Main contribution & Role in EF-IDS \\
+\midrule
+Meidan \textit{et al.} \cite{nbaiot} & IoT botnet detection &
+Traffic features and device-level detection using deep autoencoders & Source dataset for multiclass classification \\
+McMahan \textit{et al.} \cite{fedavg} & Federated learning &
+Example-weighted parameter averaging after local updates & Global aggregation rule \\
+Lundberg and Lee \cite{shap} & Explainable AI &
+Additive model explanations & Per-record feature attribution \\
+Beutel \textit{et al.} \cite{flower} & Federated orchestration &
+Client, strategy and server abstractions & Training and validation lifecycle \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Research gap}
+The selected works provide complementary components. EF-IDS addresses an
+integration and evaluation gap by connecting a non-IID IoT training
+experiment, class-specific explanation and an analyst interface. The
+centralized baseline and the federated checkpoints share the same feature
+schema, partitioned training pool, held-out cohorts and metric definitions.
+\begin{table}[H]
+\centering\footnotesize\setstretch{1.12}
+\setlength{\tabcolsep}{4pt}
+\caption{Research gap addressed by EF-IDS}\label{tab:gap}
+\begin{tabularx}{\textwidth}{@{}Yccccc@{}}
+\toprule
+Approach & \shortstack{Data-local\\training} & \shortstack{Non-IID\\FL}
+& \shortstack{IoT\\classes} & \shortstack{Local\\explanation} & \shortstack{Analyst\\interface} \\
+\midrule
+Centralized IoT classifier & No & No & Yes & Optional & Optional \\
+FedAvg reference approach & Yes & Yes & General & No & No \\
+SHAP explanation method & Unspecified & No & General & Yes & No \\
+Flower framework & Yes & Supported & General & Optional & Optional \\
+EF-IDS simulation & Yes & Yes & Yes & Yes & Yes \\
+\bottomrule
+\end{tabularx}
+\TableNote{Data locality in EF-IDS refers to the simulated training interface.}
+\end{table}
+
+\section{Techniques and algorithms relevant to the project}
+\subsection{N-BaIoT preprocessing and feature engineering}
+The input features are read in their published order. The pipeline
+validates finite numeric values, deduplicates exact raw float32 vectors
+per label and freezes the global split. For each feature \(j\),
+scikit-learn's StandardScaler accumulates the training mean and variance
+using \texttt{partial\_fit}. The transform for feature \(j\) of row \(i\)
+is
+\begin{equation}
+z_{ij}=\frac{x_{ij}-\mu_j}{s_j},
+\end{equation}
+where \(\mu_j\) is the fitted training mean and \(s_j\) is the scaler's
+stored scale based on training variance, with unit scale for constant
+features. All splits and incoming dashboard records use the same fitted
+parameters. The two attack families each have separately identified
+subtypes in the fixed class order in Table~\ref{tab:dataset-classes}.
+
+\subsection{Local classifier}
+The MLP maps \(\FeatureCount\) scaled inputs through hidden linear
+layers of widths 128 and 64 to \(\ClassCount\) output logits. ReLU and
+dropout \(p=\DropoutRate\) follow each hidden layer. Dropout is active
+during training. For a batch of \(B\) examples with logits
+\(\mathbf{z}_i\), unweighted cross-entropy takes the mean
+\begin{equation}
+\mathcal L=-\frac{1}{B}\sum_{i=1}^{B}
+\log\left(\frac{\exp(z_{i,y_i})}{\sum_{c=0}^{C-1}\exp(z_{ic})}\right),
+\end{equation}
+where \(C\) is the number of classes. PyTorch applies the loss directly to
+the logits. The inference service uses softmax for the reported
+confidence of the class selected by the largest logit. The shared
+architecture and the Adam settings are recorded in Chapter~4.
+
+\subsection{Federated averaging}
+For round \(r\), each client \(k\) begins with the global parameters
+\(\mathbf{w}_{r-1}\), runs \LocalEpochs{} local epochs and returns
+\(\mathbf{w}_{r,k}\) and its partition size \(n_k\). With participant set
+\(\mathcal{S}_r=\{0,\ldots,K-1\}\) in every round, Flower computes
+\begin{equation}
+\mathbf{w}_{r}=
+\frac{\sum_{k\in\mathcal{S}_r} n_k\mathbf{w}_{r,k}}
+     {\sum_{k\in\mathcal{S}_r} n_k}\,.
+\end{equation}
+The weight counts distinct assigned row indices once, regardless of local
+epoch count. The tensors in the model state are the averaged quantities.
+Each federated fit creates fresh Adam state. The scaler and label mapping
+are fixed data artefacts.
+
+\subsection{Non-IID clients and privacy boundary}
+For each class \(c\), the partitioner draws a vector of class proportions
+\(\mathbf q_c\sim\operatorname{Dirichlet}(\alpha\mathbf 1_K)\).
+EF-IDS uses \(\alpha=\DirichletAlpha\) and seed \(\ExperimentSeed\).
+Concentrated proportions give clients different class frequencies.
+Minimum counts and class coverage determine whether a complete draw is
+usable. The raw rows stay outside fit and evaluation messages. A
+single-process run measures the training logic and supplies no evidence
+of a privacy guarantee or network performance.
+
+\subsection{SHAP feature attribution}
+For the predicted class \(\hat c\), EF-IDS explains the model's
+pre-softmax logit \(f_{\hat c}(\mathbf x)\). Its base value is the
+mean logit for that class over a fixed set of background rows. The
+additive reconstruction is
+\begin{equation}
+f_{\hat c}(\mathbf x)\approx\phi_0+\sum_{j=1}^{d}\phi_j,
+\qquad \phi_0=\frac{1}{|R|}\sum_{\mathbf u\in R}f_{\hat c}(\mathbf u),
+\end{equation}
+where \(R\) is the set of background rows \cite{shap}. The predicted
+class remains fixed during attribution. Positive contributions raise its
+logit relative to the base. The dashboard orders features by
+\(\lvert\phi_j\rvert\) and retains their signs.
+
+\subsection{Evaluation metrics}
+For a confusion matrix \(M\) with true classes on rows and predictions on
+columns, define \(t_i=M_{ii}\), \(s_i=\sum_j M_{ij}\), and
+\(p_i=\sum_j M_{ji}\). The experiment reports
+\begin{align}
+\operatorname{Accuracy} &= \frac{\sum_i t_i}{\sum_i s_i}, &
+\operatorname{Precision}_i &= \frac{t_i}{p_i},\\
+\operatorname{Recall}_i &= \frac{t_i}{s_i}, &
+F_{1,i} &= \frac{2t_i}{p_i+s_i}.
+\end{align}
+Support is \(s_i\). A class metric with a zero denominator is set to zero.
+Accuracy is the proportion of all test rows classified correctly.
+Each macro score is the unweighted mean of the \ClassCount{} per-class
+values. A row-normalised confusion matrix divides the counts in each
+true-class row by its support.
+
+\section{Applications}
+The prototype supports comparisons of centralized and federated detectors,
+evaluation of a selected model across cohorts, and review of important
+features for individual predictions. The design can inform gateway-side
+IoT monitoring and teaching exercises on non-IID training. Its evidence
+comes from a fixed offline corpus and local HTTP requests.

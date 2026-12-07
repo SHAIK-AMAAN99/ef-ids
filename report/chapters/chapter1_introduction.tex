@@ -1,0 +1,132 @@
+\chapter{Introduction}
+Internet of Things (IoT) systems connect cameras, sensors, appliances and
+controllers to services that observe or control the physical world. Many of
+these devices have limited processing capacity, receive infrequent security
+updates, and use protocols designed for efficiency. A device can continue
+to provide its normal service while participating in botnet traffic.
+
+An intrusion detection system (IDS) uses observed network behaviour to
+identify suspicious traffic. A centralized learning pipeline pools records
+for training. Federated learning (FL) instead lets each participating
+client update a common model from its own partition and sends model
+parameters to a coordinator. EF-IDS studies that training arrangement on
+published N-BaIoT feature records \cite{nbaiot}. It uses SHAP to make the
+resulting class decisions reviewable through a local analyst dashboard.
+
+\section{Problem statement}
+Let \(I_k\) be the set of training row indices assigned to logical client
+\(k\), and let \(n_k=|I_k|\). The sets of row indices are pairwise disjoint
+and cover the frozen training split. The record at index \(i\) contains a
+feature vector \(\mathbf{x}_i\in\mathbb{R}^{d}\) and a label \(y_i\).
+Differences in class mixtures give the clients different empirical
+distributions. The experimental clients model this heterogeneity through
+Dirichlet partitioning of one prepared dataset.
+
+The model minimises the record-weighted objective
+\begin{equation}
+F(\mathbf{w})=\sum_{k=0}^{K-1}\frac{n_k}{N}F_k(\mathbf{w}),
+\qquad N=\sum_{k=0}^{K-1} n_k ,
+\end{equation}
+where \(F_k\) is the mean loss over client \(k\)'s training rows and
+\(K\) is the number of clients. FedAvg approximates this objective through
+local optimisation and parameter averaging \cite{fedavg}. Training rows stay
+on the data side of the federated interface. The resulting detector assigns
+a benign or attack subtype to one feature record. For analyst review, it
+also returns the operational status, softmax confidence and feature
+contributions explaining that class's score.
+
+The experiment asks how local training on heterogeneous partitions affects
+overall performance and the recognition of individual attack classes. A
+centralized baseline and the local checkpoints provide comparison points
+under the same data preparation and test protocol.
+
+\section{Objective}
+\begin{enumerate}[leftmargin=*]
+\item Validate N-BaIoT feature records and produce reproducible, audited
+      training, validation and test splits.
+\item Simulate non-IID clients, train a common neural classifier with
+      Flower, and aggregate the client updates by number of training rows.
+\item Evaluate the selected centralized and global models and each local
+      checkpoint on the same two held-out cohorts.
+\item Package the selected global detector with its preprocessing and
+      explanation data, and serve single-record predictions and saved
+      metrics through Flask.
+\end{enumerate}
+
+\section{Motivation}
+Traffic is generated across networks that serve different devices and
+operating environments. Copying feature records to one training centre can
+reveal usage patterns and increase the amount of data held centrally.
+Data-local training provides a way to coordinate learning while limiting
+the data exchanged by the training interface. Formal privacy requires
+additional protections for the model updates and the protocol.
+
+An operator also needs to inspect the basis of an alert. A class and
+confidence summarise the decision, while signed feature contributions show
+which traffic statistics raised or lowered the predicted class's score.
+Class-wise error analysis and per-record attribution support different
+parts of that review. The former identifies recurring misclassification
+patterns and the latter describes the behaviour of the model for a
+particular record.
+
+\section{Scope}
+\subsection{Target users and domain}
+The intended users are project evaluators, network administrators and
+security analysts inspecting an academic IDS prototype. EF-IDS consumes
+the published N-BaIoT feature schema. On the experiment host,
+\ClientCount{} logical clients train over partitions of the frozen
+training split. They are simulated participants within one process.
+
+\subsection{Intelligent modules in scope}
+\begin{enumerate}[label=\textbf{IM\arabic*:},leftmargin=*]
+\item \textbf{Data Ingestion and Preprocessing} checks the source schema,
+      deduplicates raw vectors, freezes split indices and fits the scaler.
+\item \textbf{Client Partitioning and Local Training} assigns training
+      indices and fits the PyTorch classifier on each client's rows.
+\item \textbf{Flower Server and Aggregation} dispatches fit and evaluation,
+      validates replies and computes the global model with FedAvg.
+\item \textbf{Global Detection and SHAP Explanation} loads the frozen
+      bundle, classifies a record and ranks its signed logit contributions.
+\item \textbf{Evaluation and Flask Dashboard} scores frozen checkpoints,
+      serves saved reports and presents explained predictions in a browser.
+\end{enumerate}
+
+\subsection{Out of scope for this phase}
+The work covers offline multiclass detection on engineered feature
+records and loopback analyst access. Live packet capture and feature
+extraction, packet blocking, automated incident response, continuous
+retraining, evaluation on unseen devices or time periods, and deployment
+across physical gateways are outside the experiment. Secure aggregation,
+differential privacy and production access controls remain future work.
+
+\subsection{Deliverables}
+The implementation supplies data preparation and client partitioning,
+centralized and federated trainers, frozen evaluation reports and plots,
+an inference bundle, a Flask API and browser interface, and an automated
+test suite. The accompanying manifests link these artefacts by file hash
+and identify the selected model and cohorts.
+
+\section{Software and hardware requirements}
+Table~\ref{tab:requirements} records the environment used by the archived
+experiment and its verification.
+\begin{table}[H]
+\centering\small\setstretch{1.13}
+\caption{Software and hardware requirements}
+\label{tab:requirements}
+\begin{tabularx}{\textwidth}{@{}L{.24\textwidth}Y@{}}
+\toprule
+Category & Verified environment and use \\
+\midrule
+Operating system & Windows host with a Python virtual environment \\
+Runtime & Python \PythonVersion{} in PowerShell \\
+Model and federation & PyTorch \TorchVersion{} and Flower \FlowerVersion{} \\
+Preparation & scikit-learn \ScikitVersion{}, NumPy \NumpyVersion{} and pandas \PandasVersion{} \\
+Explanation and web & SHAP \ShapVersion{}, Flask \FlaskVersion{}, and a web browser \\
+Compute and memory & CPU execution on a host with \HostMemoryGiB{} GiB of RAM \\
+Storage & Local source CSVs, prepared NumPy arrays, manifests, checkpoints and bundle \\
+Connectivity & In-process federated transport and loopback HTTP for the Flask app \\
+\bottomrule
+\end{tabularx}
+\SourceNote{The author reports host memory in \path{README.md}.
+The software versions are recorded in \path{VERIFICATION.md}.}
+\end{table}

@@ -1,0 +1,44 @@
+\FrontHeading{ABSTRACT}
+Explainable Federated Intrusion Detection System (EF-IDS) classifies benign
+and botnet traffic in N-BaIoT and explains each dashboard prediction.
+Exact raw float32 deduplication reduced \IngestedRows{} accepted rows to
+\RetainedRows{} labelled rows across \ClassCount{} classes. A seeded,
+stratified split kept identical inputs with conflicting labels together,
+and a StandardScaler was fitted on the retained training rows only.
+A Dirichlet allocation with \(\alpha=\DirichletAlpha\) produced
+\ClientCount{} non-IID clients for sequential, in-process Flower
+simulation. Validation macro F1 selected centralized epoch \CentralEpoch{}
+and federated round \FederatedRound{}.
+
+On the full test cohort of \FullTestRows{} rows, the centralized and
+federated global models achieved accuracy of \CentralFullAcc{} and
+\FederatedFullAcc{}, respectively, and macro F1 of \CentralFullFone{} and
+\FederatedFullFone{}. After excluding \RemovedTestRows{} benign test rows
+whose scaled inputs matched training or validation, accuracy on the
+\FilteredTestRows{}-row filtered cohort was \CentralFilteredAcc{} and
+\FederatedFilteredAcc{}. Macro F1 was \CentralFilteredFone{} and
+\FederatedFilteredFone{} at six decimal places. Federated Mirai ACK recall
+was \FederatedAckRecall{} on both cohorts, compared with
+\CentralAckRecall{} for the centralized model.
+
+The Flask dashboard serves the frozen round-\FederatedRound{} checkpoint.
+DeepExplainer attributes the predicted class's pre-softmax logit and
+met the reconstruction tolerance on all \ShapExplanationRows{}
+explanation rows, including the three explanation probes used to compare explainers.
+The maximum absolute error across the explanation rows was \ShapMaxError{}
+logit units. The dashboard was exercised with two loopback HTTP requests,
+whose results appear in Table~\ref{tab:loopback}.
+
+\SourceNote{\DatasetManifestPath, \path{README.md}, \path{RESULTS.md},
+\BundleVerificationPath{} and \path{VERIFICATION.md}.}
+
+\medskip
+\noindent\textbf{Keywords.} IoT intrusion detection, N-BaIoT, federated
+learning, SHAP, Flower.
+
+\medskip
+\noindent\small
+\StudentOne\ (\RollOne)\\
+\StudentTwo\ (\RollTwo)\\
+\StudentThree\ (\RollThree)
+\normalsize

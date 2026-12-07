@@ -1,0 +1,284 @@
+\chapter{Implementation}
+\section{Environmental setup}
+The run used the locked repository environment and the typed settings
+in \path{configs/experiment.yaml}. The loader rejects unknown, duplicate
+or missing settings and invalid types, ranges or dimensions. It resolves
+relative artefact paths against the repository root and rejects output
+paths inside the raw dataset. The experiment ran on CPU.
+
+\begin{table}[H]
+\centering\small\setstretch{1.13}
+\caption{Libraries and tools used by EF-IDS}\label{tab:stack}
+\begin{tabularx}{\textwidth}{@{}L{.25\textwidth}L{.20\textwidth}Y@{}}
+\toprule
+Tool & Version & Role \\
+\midrule
+Python & \PythonVersion{} & Experiment, scripts and REST service \\
+PyTorch & \TorchVersion{} & Classifier, Adam and checkpoint handling \\
+Flower & \FlowerVersion{} & Client and server APIs, protocol serialization and FedAvg \\
+SHAP & \ShapVersion{} & Predicted-logit attribution and explainer trials \\
+scikit-learn & \ScikitVersion{} & Incremental StandardScaler and persisted encoder \\
+Flask & \FlaskVersion{} & Local dashboard and HTTP API \\
+NumPy / pandas & \NumpyVersion{} / \PandasVersion{} & Chunked data and numerical arrays \\
+SciPy & \ScipyVersion{} & HiGHS assignment for conflicting-label groups \\
+Matplotlib / pytest & \MatplotlibVersion{} / \PytestVersion{} & Figures and software verification \\
+\bottomrule
+\end{tabularx}
+\SourceNote{\path{README.md}, \path{requirements.txt} and \path{VERIFICATION.md}.}
+\end{table}
+
+\section{Implementation of each module}
+\subsection{N-BaIoT acquisition and feature selection}
+The pipeline reads \SourceCsvCount{} CSVs across \DeviceCount{} source
+device directories. The layout contains one benign CSV per device, five
+Gafgyt types per device and five Mirai types for the seven devices with
+a Mirai directory. Folder and file names together determine the label,
+including the separate Scan and UDP classes in each family. The reader
+ignores the dataset's root-level structure CSV and uses the full
+\FeatureCount{}-feature schema, in identical column order for every file.
+No subsampling is enabled.
+
+In \path{efids/data/preprocess.py}, layout and headers are checked before
+artefacts are written. The CSV reader processes up to \ReadChunkRows{}
+rows per chunk. Cleaning assigns each rejected row its first applicable
+reason in this order: non-numeric, missing, infinite or float32
+overflow. Infinite values become missing during cleaning. There is no
+imputation. Accepted records are stored in float32 and retain the
+source file ID, logical source row number and accepted-row offset.
+
+\subsection{Cleaned dataset and splits}
+The deduplicator canonicalises signed zeros, computes a 16-byte BLAKE2b
+fingerprint of each raw float32 row, and externally sorts the fingerprint
+and row offset. Within a repeated fingerprint group, it compares the full
+feature bytes. When different vectors share a fingerprint, a SQLite
+spill groups their full byte strings on disk. For each exact vector and
+label, the first accepted row in the fixed device/file order is retained.
+Across all devices the reduction was from \IngestedRows{} accepted rows
+to \RetainedRows{} labelled rows. This yields \DistinctRawRows{} distinct
+raw vectors because \ConflictVectors{} vectors each carry both Gafgyt TCP
+and UDP labels.
+
+The global counts are \(N_\mathrm{tr}=\lfloor 0.8N\rfloor\),
+\(N_\mathrm{va}=\lfloor 0.1N\rfloor\), and
+\(N_\mathrm{te}=N-N_\mathrm{tr}-N_\mathrm{va}\). Largest-remainder
+allocation assigns training quotas from all retained class counts and
+validation quotas from what remains. Test receives the residual quotas.
+PCG64 seed \ExperimentSeed{} determines tie order and singleton shuffles.
+For each conflicting-label group, the same random generator chooses a
+preferred split with probabilities 0.8, 0.1 and 0.1. SciPy's
+mixed-integer solver, backed by HiGHS, assigns each whole group to one of
+the three splits within class capacities while favouring the seeded
+choices. The shuffled singleton rows then satisfy the remaining quotas.
+Both conflicting groups landed in training. Infeasible atomic assignments,
+missing class representation in any split, or detected raw cross-split
+overlap raise \path{GlobalSplitError}.
+
+The scaler fits by \path{StandardScaler.partial_fit} over only
+\TrainRows{} deduplicated training rows after the split is frozen.
+The fitted transform is applied to all splits in bounded reads into
+float32 storage. Separate equality audits ignore labels. The raw audit
+found \RawOverlappingVectors{} shared vectors across splits. Float32
+rounding after standardisation resulted in \OverlappingVectors{} exact
+cross-split scaled vectors spanning \OverlappingRows{} rows. The first
+historical run stopped under its original disjointness rule. The approved
+finalisation preserved the arrays and splits, verified the stored scaler
+and recorded \path{ScaledCrossSplitOverlap} in the manifest and log.
+Chapter~5 reports both the full and overlap-filtered test cohorts.
+
+\begin{figure}[H]
+\centering
+\input{figures/preprocessing}
+\caption{N-BaIoT preprocessing and client-partition workflow}
+\label{fig:preprocessing}
+\SourceNote{\DatasetManifestPath, \PartitionManifestPath,
+\path{efids/data/preprocess.py} and \path{efids/data/partition.py}.}
+\end{figure}
+
+\subsection{Heterogeneous client streams}
+\path{dirichlet_partition} shuffles the training indices for each class
+and draws \ClientCount{} proportions at \(\alpha=\DirichletAlpha\)
+using PCG64 seed \ExperimentSeed{}. It floors the cumulative cut
+positions in client-ID order and gives the final client the remainder.
+After accepting a draw it shuffles the indices within each client.
+An attempt is accepted when every client has at least
+\PartitionMinRows{} rows from at least \PartitionMinClasses{} classes.
+The same generator advances through at most \PartitionMaxRetries{}
+retries after the initial draw. Infeasible settings are rejected before
+sampling. Exhausting the retry limit raises \path{PartitionError}.
+
+The archived allocation succeeded after \PartitionAttempts{} attempt
+and \PartitionRetries{} retries. Finalisation reused the verified
+diagnostic client indices. The five files are pairwise disjoint and
+their union equals the full frozen training set. Validation and test rows
+are outside that union. Figure~\ref{fig:allocation} shows the training
+rows assigned to each client in \PartitionManifestPath.
+
+\begin{figure}[H]
+\centering
+\ReportGraphic{client-allocation}
+\caption{Training rows allocated to the five logical clients}
+\label{fig:allocation}
+\SourceNote{\PartitionManifestPath.}
+\end{figure}
+
+\EvidenceTable{partition}{Client training sizes and FedAvg weights}
+  {\PartitionManifestPath. Each weight is the client training count
+   divided by the global training count.}
+
+\subsection{Local training}
+\path{efids/models.py} uses the same sequential PyTorch model for both
+trainers. The linear layers have sizes \(115\rightarrow128\rightarrow64
+\rightarrow11\), with ReLU and dropout \(p=\DropoutRate\) after each
+hidden layer. The output contains logits. Unweighted cross-entropy and
+Adam use learning rate \LearningRate{}, minibatches of up to
+\BatchSize{} rows, and zero data-loader workers. No class weights or
+class resampling alter the objective.
+
+The trainers read the scaled, memory-mapped features. They sort row
+offsets, shuffle blocks and shuffle rows within bounded pools for the
+training iterator. A complete epoch covers the assigned rows once,
+including the final short batch. Each client fit loads the round's base
+parameters into a new model, derives separate shuffling and dropout
+streams from the experiment seed, base version and client ID, and creates
+a fresh Adam optimizer. Adam state persists across the \LocalEpochs{}
+local epochs of that fit. The client returns its updated model and
+partition size, with loss and execution summaries.
+
+\subsection{Flower server}
+The approved transport is a sequential in-process simulation. Flower
+\FlowerVersion{}'s Ray backend needed the optional Ray dependency, which
+was unavailable for the archived experiment on the \HostMemoryGiB{} GiB
+Windows host. Flower's server runs with one worker, and the local
+\path{InProcessProxy} calls wrapped \path{NumPyClient} instances. The
+proxy serializes fit and evaluation messages to Flower protobuf bytes
+and parses them back in both directions. The execution uses no Ray engine
+or training network sockets.
+
+All five clients participate in every round. \path{VerifiedFedAvg}
+checks fit completeness, base version, client identity, the recorded
+example count and compatible finite tensors. It sorts replies by
+client ID for stable summation, applies Flower's example-weighted FedAvg
+and verifies the aggregate. A failed or invalid fit aborts the round.
+During evaluation, clients receive the aggregate and disjoint validation
+slices. The server checks coverage and sums the confusion counts before
+computing validation macro F1. The run completed \FederatedRounds{}
+rounds. Round \FederatedRound{} was selected by maximum validation
+macro F1, retaining the earliest round on a tie.
+
+The trainer locks the run directory during execution and atomically
+persists \path{resume.pt} at round zero and after each validated round.
+The file includes the latest model, best global and paired local
+checkpoints, history and Python and PyTorch random states. Resume
+verifies the resolved settings, artefacts, revision, source fingerprint
+and runtime versions. It republishes any interrupted exports and repeats
+an unfinished round from the last verified boundary. The saved full run
+completed in one invocation, as recorded in its \path{summary.json}.
+
+\subsection{Centralized baseline}
+The baseline verifies client indices and their exact coverage of the
+frozen training split. It trains a separately initialised MLP for
+\CentralEpochs{} epochs over the same \TrainRows{} scaled rows.
+The seed is \ExperimentSeed{}. One Adam optimizer is carried across
+the epoch loop. Each epoch scores all \ValidationRows{} validation
+rows in evaluation mode, with dropout disabled. The best checkpoint is
+selected on highest validation macro F1, with earliest epoch on ties.
+The selected epoch was \CentralEpoch{}. Both trainers reserve test
+inference for the frozen evaluation.
+
+\subsection{SHAP integration}
+The bundle builder checks the round-\FederatedRound{} checkpoint against
+\path{configs/evaluation_manifest.json}, verifies the associated
+artefacts and draws two disjoint sets from the frozen training rows
+using seed \ExperimentSeed{}. It stores \BackgroundRows{} scaled
+background rows and uses \ShapExplanationRows{} explanation rows to
+calculate global importance.
+The builder verifies exact reproduction of those scaled features from
+the original values and the packaged scaler. It publishes the bundle
+only after payload verification and a reload-and-predict check.
+
+The predictor accepts one raw sequence in bundle order or one mapping
+with exactly the bundle's feature names. It rejects malformed,
+non-numeric and non-finite values, including values that overflow
+float32. It scales the row once and explains the predicted class's
+logit with DeepExplainer. The class's softmax probability is returned
+as confidence. Every prediction verifies
+\begin{equation}
+\left|\phi_0+\sum_{j=1}^{d}\phi_j-f_{\hat c}(\mathbf x)\right|
+\leq 0.001+0.001\left|f_{\hat c}(\mathbf x)\right|.
+\end{equation}
+The response contains all \FeatureCount{} signed contributions and the
+top \TopFeatures{} by absolute magnitude. Benign maps to NORMAL and the
+attack classes map to ATTACK.
+
+\subsection{Evaluation harness}
+The evaluator verifies each checkpoint, config, history, dataset and
+partition manifest against the frozen definition before scoring. The
+full cohort is the frozen test index. The filtered cohort retains its
+order and excludes exact scaled matches with training or validation.
+The evaluator checks membership, order and per-class supports. It
+uses one evaluation-mode CPU pass over each full-test checkpoint and
+accumulates the filtered confusion counts through a mask in the same
+pass. It writes metrics and a separate attempt record with digests.
+
+\subsection{Flask dashboard}
+The \path{efids.web:create_app} factory validates the bundle manifest
+against \path{configs/inference_bundle.sha256}, confirms the checkpoint
+and round identity, and verifies the bundle payload hashes. It restricts
+the host configuration and incoming requests to loopback. The overview
+reads selected validation results. The full and filtered tabs read the
+saved Step~7 metrics for the centralized checkpoint, global checkpoint
+and local checkpoints. Selecting a checkpoint changes the saved metrics
+shown. Record analysis continues to use the round-\FederatedRound{}
+global model. Figures~\ref{fig:dashboard-normal} and
+\ref{fig:dashboard-attack} are illustrative captures of the running app
+with signed SHAP contributions for Benign (NORMAL) and Mirai: Scan
+(ATTACK). Table~\ref{tab:loopback} reports the separate archived requests.
+
+\begin{table}[H]
+\centering\small\setstretch{1.12}
+\caption{Flask routes used by the dashboard}\label{tab:flask}
+\begin{tabularx}{\textwidth}{@{}L{.29\textwidth}Y@{}}
+\toprule
+Route & Behaviour \\
+\midrule
+\path{GET /} & Renders the analyst dashboard. \\
+\path{GET /api/health} & Returns ready status, checkpoint identity and feature schema
+with HTTP 200, or HTTP 503 when the bundle is unavailable. \\
+\path{GET /api/metrics} & Returns saved validation and test metrics with HTTP 200.
+Invalid or unavailable evaluation artefacts yield HTTP 503 independently of bundle readiness. \\
+\path{POST /api/predict} & Accepts a JSON object containing only \path{features}.
+HTTP 200 carries the prediction and attribution, HTTP 400 reports invalid
+input, and HTTP 503 indicates an unavailable bundle. Unexpected errors
+yield a generic HTTP 500 response and a server-side traceback. \\
+\bottomrule
+\end{tabularx}
+\TableNote{Malformed JSON and an oversized prediction body are handled as
+HTTP 400. The configured request bound is 128 KiB. Prediction responses
+include \path{Cache-Control: no-store}.}
+\SourceNote{\path{efids/web/__init__.py}, \path{efids/web/routes.py} and
+\path{efids/inference.py}.}
+\end{table}
+
+\section{Artefact storage and connectivity}
+The training and verification tools store JSON, NumPy arrays and
+checkpoints in stage-specific directories. SQLite serves as temporary
+fingerprint collision storage in preprocessing. The Flask service reads
+the frozen artefacts and processes prediction requests in memory without
+record persistence. Flower messages stay within the process. Loopback
+HTTP connects the browser to the Flask service.
+
+\section{Integration and deployment}
+The integration order was preparation, partitioning, centralized
+training, federated training, checkpoint freeze, two-cohort evaluation,
+inference bundle and local serving. The historical preprocessing run
+used saved-array finalisation followed by verified diagnostic client
+reuse. The server-side dataset, partition and checkpoint identities are
+listed in Appendix~\ref{sec:digests}. The archived results can be
+rechecked independently of any new training.
+\begin{Verbatim}[fontsize=\footnotesize]
+.\.venv\Scripts\python.exe -m scripts.make_results --check
+\end{Verbatim}
+The repository documents serving with Flask on \path{127.0.0.1:5000}
+using \path{efids.web:create_app}. The archived verification used a
+temporary loopback port. Deployment evidence is limited to the local
+prototype and the saved experiment.

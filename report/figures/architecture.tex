@@ -1,0 +1,41 @@
+\begin{tikzpicture}[
+  >=Stealth, flow/.style={->,thick,draw=black!72},
+  module/.style={draw=black!65,rounded corners=2pt,fill=blue!4,
+    align=center,text width=87mm,inner xsep=3mm,inner ysep=1.45mm},
+  flowlabel/.style={font=\footnotesize,align=center,inner sep=2pt},
+  font=\footnotesize, node distance=6.5mm
+]
+\node[module] (ingest) {\textbf{IM1 Data Ingestion and Preprocessing}\\
+  \texttt{efids.preprocess}\\Read N-BaIoT CSVs, deduplicate, split and scale};
+\node[module,below=of ingest] (client) {\textbf{IM2 Client Partitioning and Local Training}\\
+  \texttt{efids.data.partition}, \texttt{efids.federated.client}\\
+  Traffic rows stay in each client loader};
+\node[module,below=15mm of client] (server) {\textbf{IM3 Flower Server and Aggregation}\\
+  \texttt{efids.run\_federated}, \texttt{efids.federated.server}\\
+  Validate replies, apply FedAvg and pool validation counts};
+\node[module,below=of server] (explain) {\textbf{IM4 Global Detection and SHAP Explanation}\\
+  \texttt{efids.build\_bundle}, \texttt{efids.inference}\\
+  Package model, scaler, label map and background rows};
+\node[module,below=of explain] (web) {\textbf{IM5 Evaluation and Flask Dashboard}\\
+  \texttt{efids.evaluate}, \texttt{efids.web}\\
+  Score checkpoints, serve metrics and explain predictions};
+
+\draw[flow] ($(ingest.south)+(-36mm,0)$) --
+  node[flowlabel,right] {Prepared features and frozen training indices}
+  ($(client.north)+(-36mm,0)$);
+\draw[flow] ($(server.north)+(-36mm,0)$) --
+  node[flowlabel,right,text width=29mm] {Global parameters\\Round metadata}
+  ($(client.south)+(-36mm,0)$);
+\draw[flow] ($(client.south)+(36mm,0)$) --
+  node[flowlabel,left,text width=36mm] {Updated parameters\\Example counts\\Aggregate metrics}
+  ($(server.north)+(36mm,0)$);
+\draw[flow] ($(server.south)+(-36mm,0)$) --
+  node[flowlabel,right] {Validation-selected global checkpoint}
+  ($(explain.north)+(-36mm,0)$);
+\draw[flow] ($(explain.south)+(-36mm,0)$) --
+  node[flowlabel,right] {Inference bundle}
+  ($(web.north)+(-36mm,0)$);
+\draw[flow] (server.east) -- ++(13mm,0) |-
+  node[pos=0.25,flowlabel,right,text width=19mm] {Frozen checkpoints}
+  (web.east);
+\end{tikzpicture}

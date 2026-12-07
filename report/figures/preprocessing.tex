@@ -1,0 +1,18 @@
+\begin{tikzpicture}[
+  >=Stealth, flow/.style={->,thick,draw=black!72},
+  process box/.style={draw=black!65,rounded corners=2pt,fill=blue!4,
+    align=center,text width=36mm,minimum height=22mm,inner xsep=2mm,inner ysep=2mm},
+  font=\footnotesize
+]
+\node[process box] (csv) at (0,0) {\textbf{N-BaIoT CSVs}\\\SourceCsvCount{} files\\\FeatureCount{} feature columns};
+\node[process box] (validate) at (4.6,0) {\textbf{Validate and clean}\\Check schema and values\\\IngestedRows{} accepted rows};
+\node[process box] (dedup) at (9.2,0) {\textbf{Deduplicate raw float32}\\One row per\\vector and label\\\RetainedRows{} retained rows};
+\node[process box] (split) at (9.2,-3.25) {\textbf{Freeze stratified split}\\Train \TrainRows{}\\Validation \ValidationRows{}\\Test \FullTestRows{}};
+\node[process box] (scale) at (4.6,-3.25) {\textbf{Fit StandardScaler}\\Training rows only\\Transform all splits};
+\node[process box] (partition) at (0,-3.25) {\textbf{Partition training rows}\\Dirichlet \(\alpha=\DirichletAlpha\)\\\ClientCount{} logical clients};
+\draw[flow] (csv.east) -- (validate.west);
+\draw[flow] (validate.east) -- (dedup.west);
+\draw[flow] (dedup.south) -- (split.north);
+\draw[flow] (split.west) -- (scale.east);
+\draw[flow] (scale.west) -- (partition.east);
+\end{tikzpicture}

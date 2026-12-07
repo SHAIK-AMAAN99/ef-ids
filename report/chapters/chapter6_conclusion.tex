@@ -1,0 +1,54 @@
+\chapter{Conclusion \& Future Enhancements}
+EF-IDS integrates N-BaIoT preparation, centralized and federated
+classification, frozen checkpoint evaluation, predicted-class SHAP
+attribution and a local Flask dashboard. Deduplication retained
+\RetainedRows{} labelled records from \IngestedRows{} accepted records.
+A reproducible Dirichlet partition assigned the frozen training rows to
+\ClientCount{} clients, and Flower completed \FederatedRounds{}
+sequential FedAvg rounds.
+
+Validation macro F1 selected centralized epoch \CentralEpoch{} and
+federated round \FederatedRound{}. On the full test cohort, the
+centralized model recorded \CentralFullAcc{} accuracy and
+\CentralFullFone{} macro F1. The federated global model recorded
+\FederatedFullAcc{} accuracy and \FederatedFullFone{} macro F1. On
+the filtered cohort those values were \CentralFilteredAcc{} and
+\CentralFilteredFone{} for the centralized model and
+\FederatedFilteredAcc{} and \FederatedFilteredFone{} for the
+federated model. The federated global checkpoint improved macro F1
+over every local checkpoint on both cohorts. Its Mirai ACK recall was
+\FederatedAckRecall{} versus \CentralAckRecall{} for the centralized
+model, with \AckAsUdp{} ACK records predicted as Mirai UDP. Gafgyt TCP
+and UDP remained rare, with \TcpTestRows{} and \UdpTestRows{} test
+records in each cohort.
+
+The dashboard serves round \FederatedRound{} and returns signed
+explanations for a record's selected logit. DeepExplainer reconstructed
+the logit within tolerance on \ShapPassRows{} of \ShapExplanationRows{}
+explanation rows, with maximum absolute error \ShapMaxError{}.
+The saved-run audit verified the frozen results and two real held-out
+HTTP predictions. The evidence characterises offline record-level
+evaluation and local serving. It bounds conclusions about device
+generalisation, communication cost and field deployment.
+
+\clearpage
+\section*{Future enhancements}
+\begin{enumerate}[leftmargin=*]
+\item \textbf{Group-held-out evaluation.} Hold out complete devices,
+      flows or time periods. Report class supports and gather additional
+      independent observations for scarce attack types. Examine the
+      Mirai ACK/UDP error pattern on those cohorts.
+\item \textbf{Multi-host deployment.} Run clients on separate hosts
+      and measure message sizes, latency, outages and the effect of
+      client availability under a network transport.
+\item \textbf{Secure aggregation and differential privacy.} Define
+      the threat model, add authenticated secure aggregation or
+      privacy-preserving training, and measure the privacy and utility
+      trade-offs for rare classes.
+\item \textbf{Drift handling.} Monitor feature and class distribution
+      changes over time, validate recalibration on later records and
+      record when a newer model supersedes the frozen checkpoint.
+\item \textbf{Production serving.} Add access control, transport
+      encryption, rate limits, operational monitoring and a deployment
+      process that preserves bundle integrity and model traceability.
+\end{enumerate}

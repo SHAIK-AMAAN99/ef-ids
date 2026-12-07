@@ -1,0 +1,122 @@
+\chapter{Source / Implementation Excerpts}
+The excerpts below are taken from the repository. The surrounding text
+traces their inputs, outputs and failure paths.
+
+\section{N-BaIoT preprocessing and client partitioning}
+\subsection{Raw deduplication and grouped split}
+The entry point \path{efids/preprocess.py} calls
+\path{efids.data.preprocess.preprocess}, or the saved-array finaliser if
+explicitly selected. Exact float32 groups in
+\path{efids/data/deduplicate.py} yield the first accepted index per label
+and copy counts after byte-level verification. The deduplication loop
+marks each representative and returns the rows of conflicting groups.
+\begin{Verbatim}[fontsize=\scriptsize]
+    for firsts, copies in index.groups(raw_path, labels, n_classes, logger):
+        representatives = firsts[firsts >= 0]
+        keep[representatives] = True
+        counts += copies > 0
+        unique_vectors += 1
+        if len(representatives) > 1:
+            conflicts.append(representatives.tolist())
+            cross_label_source_rows += int(copies.sum())
+\end{Verbatim}
+\path{freeze_grouped_split} in \path{efids/data/preprocess.py} computes
+largest-remainder train quotas, then validation quotas on the residual
+counts, and leaves the remainder for test. HiGHS assigns each conflict
+group to one eligible split. The assigned rows consume matching label
+capacities as follows.
+\begin{Verbatim}[fontsize=\scriptsize]
+        for group, choice in zip(conflict_groups, selections):
+            split_id = int(np.argmax(choice))
+            group = np.asarray(group, dtype=np.int64)
+            tags[group] = split_id
+            remaining[:, split_id] -= np.bincount(labels[group], minlength=len(CLASS_LABELS))
+\end{Verbatim}
+The function fills the remaining quotas from per-class shuffled
+singletons, writes the split membership and saves an ordered index
+array per split. Infeasible grouped allocation raises
+\path{GlobalSplitError}. The scaler fits only after these memberships
+have been frozen.
+
+\subsection{Dirichlet partition}
+\path{dirichlet_partition} in \path{efids/data/partition.py} uses the
+following allocation within each class after validating the shuffled
+indices and the Dirichlet proportions. The final partition receives the
+residual slice.
+\begin{Verbatim}[fontsize=\scriptsize]
+            cut_points = np.floor(np.cumsum(proportions)[:-1] * len(indices)).astype(np.int64)
+            for client_id, selection in enumerate(np.split(indices, cut_points)):
+                parts[client_id].append(selection)
+                counts[client_id, label_id] = len(selection)
+        sizes = counts.sum(axis=1)
+        variety = (counts > 0).sum(axis=1)
+\end{Verbatim}
+The outer loop retries the entire draw if any client fails either
+minimum. On success it shuffles within each client, verifies the exact
+training union and writes the partition manifest with per-file hashes.
+
+\section{Flower client/server training and aggregation}
+\path{efids/federated/inprocess.py} uses the following serialization
+for fit and evaluation requests and responses. Its
+\path{run_server} creates the Flower server with one worker.
+\begin{Verbatim}[fontsize=\scriptsize]
+def wire_copy(message, encode, decode):
+    proto = encode(message)
+    return decode(type(proto).FromString(proto.SerializeToString()))
+\end{Verbatim}
+Each round starts from the current global model. The client adapter
+in \path{efids/federated/client.py} loads those parameters and trains
+on its partition with fresh Adam state. Following response validation,
+\path{VerifiedFedAvg.aggregate_fit} in \path{efids/federated/server.py}
+invokes Flower's weighted aggregation as follows.
+\begin{Verbatim}[fontsize=\scriptsize]
+        ordered = sorted(results, key=lambda item: item[1].metrics["client_id"])
+        parameters, metrics = super().aggregate_fit(server_round, ordered, [])
+        check_arrays(parameters_to_ndarrays(parameters), self.reference)
+\end{Verbatim}
+The server evaluates the aggregate over disjoint validation slices and
+sums their confusion counts. The round log writes the validated boundary
+and updates the best checkpoint when validation macro F1 improves.
+
+\section{Prediction, SHAP explanation and Flask response}
+\path{predict_and_explain} in \path{efids/inference.py} first coerces the
+raw input to the bundled schema and applies the fitted scaler. It checks
+that scaling yields finite values, calls the explainer under the bundle
+lock and ranks the signed results.
+\begin{Verbatim}[fontsize=\scriptsize]
+    with bundle.lock, torch.inference_mode(False), torch.enable_grad():
+        result = explain_prediction(bundle.model, bundle.background, scaled, bundle.settings)
+    label = bundle.labels[result.class_id]
+    order = np.argsort(-np.abs(result.values), kind="stable")
+\end{Verbatim}
+The explainer in \path{efids/explain.py} wraps the predicted class's
+logit for DeepExplainer and raises an error when the additive
+reconstruction exceeds the tolerance. The inference response carries the
+class, status, softmax confidence, reconstruction fields and both full
+and top-ranked attribution lists.
+
+In \path{efids/web/routes.py}, the root route renders the template,
+\path{/api/health} reports bundle readiness and \path{/api/metrics}
+reads the independent frozen reports. For \path{POST /api/predict},
+the route checks bundle availability, the JSON media type and parsing,
+the request size and the exact body key set. It then uses this return
+path for valid or invalid feature values.
+\begin{Verbatim}[fontsize=\scriptsize]
+    try:
+        return jsonify(predict_and_explain(body["features"], bundle))
+    except InvalidFeatures as exc:
+        return jsonify(error=str(exc)), 400
+\end{Verbatim}
+Flask handles unexpected exceptions through the application's HTTP 500
+handler. An after-request hook disables caching for prediction responses.
+
+\clearpage
+\section{Frozen artefact digests}\label{sec:digests}
+Table~\ref{tab:digests} records the digests used to identify the
+published cohorts and primary model checkpoints. The evaluation
+manifest also stores digests for all five local checkpoints and both
+resolved configs and histories. The bundle manifest contains per-payload
+hashes.
+\EvidenceTable{digests}{SHA-256 digests identifying the frozen experiment}
+  {\path{configs/evaluation_manifest.json}, \path{configs/inference_bundle.sha256}
+   and the file bytes of the evaluation manifest.}
